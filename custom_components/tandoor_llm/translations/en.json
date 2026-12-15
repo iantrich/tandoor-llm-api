@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Tandoor server",
+        "description": "Enter your Tandoor address and an API token (Tandoor > Settings > API). The token needs read and write access. It is stored by Home Assistant and never written to disk by this integration.",
+        "data": {
+          "url": "Tandoor URL",
+          "token": "API token"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "That does not look like a web address.",
+      "invalid_auth": "Tandoor rejected that token.",
+      "cannot_connect": "Could not reach Tandoor. Check the address and try again."
+    },
+    "abort": {
+      "already_configured": "That Tandoor server is already set up."
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "domain": "tandoor_llm",
+  "name": "Tandoor LLM API",
+  "codeowners": [
+    "@iantrich"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/iantrich/tandoor-llm-api",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/iantrich/tandoor-llm-api/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
