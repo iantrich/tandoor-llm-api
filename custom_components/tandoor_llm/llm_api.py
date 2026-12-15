@@ -43,6 +43,13 @@ API_PROMPT = (
     "recipe's ingredients, check the pantry with list_inventory_entries and "
     "tell the user what is already on hand. Mark things bought with "
     "bulk_check_shopping_entries rather than deleting them.\n"
+    "Aisles: list_supermarket_categories shows the user's aisles. Give an "
+    "item an `aisle` when adding or updating it; the aisle sticks to the food. "
+    "If the user names an aisle that does not exist, offer to create it with "
+    "create_supermarket_category. create_supermarket and "
+    "add_category_to_supermarket set up a store's walking order.\n"
+    "If list_meal_types is empty, offer to create the user's meal types "
+    "(create_meal_type) before scheduling anything.\n"
     "Pantry: add_inventory_item needs a food id, unit id and location id "
     "(list_foods, list_units, list_inventory_locations; create_food if the "
     "food is missing). consume_inventory_item uses stock up without deleting "
@@ -120,6 +127,11 @@ PAGE = {
     O("page_size", "Results per page."): ID,
 }
 DATE_HELP = "Date as YYYY-MM-DD."
+AISLE_HELP = (
+    "Aisle name from list_supermarket_categories. Tandoor keeps the aisle on "
+    "the food, so this changes it for that food everywhere, not just this "
+    "entry. An unknown name is refused."
+)
 
 _INGREDIENT = {
     R("food", "Food name, e.g. 'onion'. Matched by name or created."): str,
@@ -336,6 +348,33 @@ TOOLS: list[type[TandoorTool]] = [
         READ_ONLY,
     ),
     _tool(
+        "create_meal_type",
+        "Create a Tandoor meal type",
+        "Create a meal type such as Breakfast, Lunch or Dinner. Meals cannot be "
+        "scheduled until at least one exists. Creating an existing name returns "
+        "it unchanged.",
+        {
+            R("name", "Meal type name, e.g. 'Dinner'."): str,
+            O("order", "Sort position, lowest first."): ID,
+            O("color", "Hex colour, e.g. '#FF8800'."): str,
+            O("time", "Usual time, HH:MM."): str,
+        },
+        WRITE_ADDITIVE,
+    ),
+    _tool(
+        "update_meal_type",
+        "Update a Tandoor meal type",
+        "Rename or restyle a meal type; only the fields given change.",
+        {
+            R("id", "Meal type ID, from list_meal_types."): ID,
+            O("name", "New name."): str,
+            O("order", "Sort position, lowest first."): ID,
+            O("color", "Hex colour, e.g. '#FF8800'."): str,
+            O("time", "Usual time, HH:MM."): str,
+        },
+        WRITE_IDEMPOTENT,
+    ),
+    _tool(
         "list_meal_plans",
         "List the Tandoor meal plan",
         "List meal plan entries in a date range, for you and your household.",
@@ -432,6 +471,7 @@ TOOLS: list[type[TandoorTool]] = [
                     R("food", "Item name, e.g. 'eggs'."): str,
                     O("amount", "Quantity. Default 1."): NUM,
                     O("unit", "Unit name, e.g. 'kg'."): str,
+                    O("aisle", AISLE_HELP): str,
                 }
             ],
             O("shopping_list_ids", "Put the items on exactly these lists, from list_shopping_lists."): [ID],
@@ -449,6 +489,7 @@ TOOLS: list[type[TandoorTool]] = [
             O("unit_id", "Unit ID, from list_units."): NULLABLE_ID,
             O("checked", "Already bought. Default false."): bool,
             O("shopping_list_ids", "Put the entry on exactly these lists, from list_shopping_lists."): [ID],
+            O("aisle", AISLE_HELP): str,
         },
         WRITE_ADDITIVE,
     ),
@@ -464,6 +505,7 @@ TOOLS: list[type[TandoorTool]] = [
             O("unit_id", "Unit ID, from list_units. null clears it."): NULLABLE_ID,
             O("checked", "Bought or not."): bool,
             O("shopping_list_ids", "Exactly these lists. [] clears them."): [ID],
+            O("aisle", AISLE_HELP): str,
         },
         WRITE_IDEMPOTENT,
     ),
@@ -497,6 +539,40 @@ TOOLS: list[type[TandoorTool]] = [
         "List supermarket categories, used to group the shopping list by aisle.",
         PAGE,
         READ_ONLY,
+    ),
+    _tool(
+        "create_supermarket_category",
+        "Create a Tandoor aisle category",
+        "Create an aisle category such as Produce. Use its name as `aisle` when "
+        "adding to the shopping list. Names are unique.",
+        {
+            R("name", "Category name, e.g. 'Produce'."): str,
+            O("description", "Free-text description."): str,
+        },
+        WRITE_ADDITIVE,
+    ),
+    _tool(
+        "create_supermarket",
+        "Create a Tandoor supermarket",
+        "Create a store. Then place aisle categories in it, in walking order, "
+        "with add_category_to_supermarket.",
+        {
+            R("name", "Store name. Unique."): str,
+            O("description", "Free-text description."): str,
+        },
+        WRITE_ADDITIVE,
+    ),
+    _tool(
+        "add_category_to_supermarket",
+        "Place an aisle in a Tandoor supermarket",
+        "Put an aisle category into a store at a position, so the shopping list "
+        "can be ordered the way you walk the store.",
+        {
+            R("category_id", "Category ID, from list_supermarket_categories."): ID,
+            R("supermarket_id", "Store ID, from list_supermarkets."): ID,
+            O("order", "Position in the store, lowest first. Default 0."): ID,
+        },
+        WRITE_ADDITIVE,
     ),
     # pantry
     _tool(

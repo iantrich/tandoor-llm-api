@@ -113,7 +113,7 @@ async def test_update_meal_plan_can_clear_the_recipe(client):
 
 @pytest.mark.asyncio
 async def test_updates_with_no_fields_are_refused(client):
-    for call in (client.update_recipe(1), client.update_meal_plan(1),
+    for call in (client.update_recipe(1), client.update_meal_plan(1), client.update_meal_type(1),
                  client.update_shopping_entry(1), client.update_inventory_entry(1)):
         with pytest.raises(ValidationError):
             await call
@@ -229,6 +229,86 @@ async def test_import_refuses_unusable_scrapes_and_writes_nothing(client):
     with pytest.raises(ValidationError, match="site not supported"):
         await client.import_recipe_from_url("https://example.com/r")
     assert [c for c in calls(client) if c[0] != "POST" or "from-source" not in c[1]] == []
+
+
+CATS = {"results": [{"id": 8, "name": "Produce"}, {"id": 9, "name": "Dairy"}]}
+
+
+@pytest.mark.asyncio
+async def test_aisle_is_set_on_the_food_before_the_entry_is_created(client):
+    async def api(method, path, **kw):
+        if path == "/api/supermarket-category/":
+            return CATS
+        if path == "/api/shopping-list-entry/":
+            return {"id": 1, "food": {"id": 5, "name": "kale", "supermarket_category": {"id": 8, "name": "Produce"}}}
+        return {}
+
+    client.request.side_effect = api
+    out = await client.create_shopping_entry(amount=1, food_id=5, aisle="produce")
+    assert [c for c in calls(client) if c[0] != "GET"] == [("PATCH", "/api/food/5/"), ("POST", "/api/shopping-list-entry/")]
+    patch = next(c for c in client.request.await_args_list if c.args[0] == "PATCH")
+    assert patch.kwargs["body"] == {"supermarket_category": 8}
+    assert out["aisle"] == "Produce"
+
+
+@pytest.mark.asyncio
+async def test_unknown_aisle_is_refused_and_lists_the_real_ones(client):
+    client.request.return_value = CATS
+    with pytest.raises(ValidationError, match="Produce.*Dairy|Dairy.*Produce"):
+        await client.create_shopping_entry(amount=1, food_id=5, aisle="Bakery")
+    assert all(c[0] == "GET" for c in calls(client))
+
+
+@pytest.mark.asyncio
+async def test_add_shopping_items_with_a_bad_aisle_writes_nothing(client):
+    client.request.return_value = CATS
+    with pytest.raises(ValidationError):
+        await client.add_shopping_items([{"food": "milk", "aisle": "Dairy"}, {"food": "x", "aisle": "Nope"}])
+    assert all(c[0] == "GET" for c in calls(client))
+
+
+@pytest.mark.asyncio
+async def test_add_shopping_items_sets_aisle_only_when_it_differs(client):
+    async def api(method, path, **kw):
+        if path == "/api/supermarket-category/":
+            return CATS
+        if method == "GET":
+            return {"results": [{"id": 1, "name": "milk", "supermarket_category": {"id": 9, "name": "Dairy"}}]}
+        return {"id": 1, "food": {"id": 1, "name": "milk"}}
+
+    client.request.side_effect = api
+    await client.add_shopping_items([{"food": "milk", "aisle": "Dairy"}])
+    assert ("PATCH", "/api/food/1/") not in calls(client)
+
+
+@pytest.mark.asyncio
+async def test_update_entry_aisle_changes_the_entrys_food(client):
+    async def api(method, path, **kw):
+        if path == "/api/supermarket-category/":
+            return CATS
+        return {"id": 3, "checked": False, "food": {"id": 7, "name": "kale"}}
+
+    client.request.side_effect = api
+    await client.update_shopping_entry(3, aisle="Dairy")
+    patch = next(c for c in client.request.await_args_list if c.args[0] == "PATCH")
+    assert patch.args[1] == "/api/food/7/" and patch.kwargs["body"] == {"supermarket_category": 9}
+    assert ("PATCH", "/api/shopping-list-entry/3/") not in calls(client)
+
+
+@pytest.mark.asyncio
+async def test_create_tools_post_the_right_bodies(client):
+    client.request.return_value = {"id": 4, "name": "x", "order": 1}
+    await client.create_meal_type("Dinner", order=3, time="18:00")
+    await client.create_supermarket_category("Produce")
+    await client.create_supermarket("Kroger")
+    await client.add_category_to_supermarket(8, 2, order=1)
+    bodies = {c.args[1]: c.kwargs["body"] for c in client.request.await_args_list}
+    await client.update_meal_type(4, name="Supper")
+    assert ("PATCH", "/api/meal-type/4/") in calls(client)
+    assert bodies["/api/meal-type/"] == {"name": "Dinner", "order": 3, "time": "18:00"}
+    assert bodies["/api/supermarket-category/"] == {"name": "Produce"}
+    assert bodies["/api/supermarket/"] == {"name": "Kroger", "category_to_supermarket": []}
+    assert bodies["/api/supermarket-category-relation/"] == {"category": 8, "supermarket": 2, "order": 1}
 
 
 # --- the HTTP layer itself, against a real local server --------------------

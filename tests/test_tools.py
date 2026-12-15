@@ -36,7 +36,9 @@ EXPECTED = {
     "list_supermarket_categories", "list_inventory_locations",
     "list_inventory_entries", "add_inventory_item", "update_inventory_entry",
     "consume_inventory_item", "move_inventory_item", "delete_inventory_entry",
-    "create_cook_log", "list_cook_logs",
+    "create_cook_log", "list_cook_logs", "create_meal_type", "update_meal_type",
+    "create_supermarket_category", "create_supermarket",
+    "add_category_to_supermarket",
 }
 
 

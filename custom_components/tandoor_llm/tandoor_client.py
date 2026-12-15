@@ -203,6 +203,8 @@ def slim_shopping_entry(e: dict[str, Any]) -> dict[str, Any]:
         "unit_id": _id(e.get("unit")),
         "amount": e.get("amount"),
         "checked": e.get("checked"),
+        # The aisle is the food's supermarket category.
+        "aisle": _name((e.get("food") or {}).get("supermarket_category")),
         "list_recipe": e.get("list_recipe"),
         "shopping_lists": [
             {"id": x.get("id"), "name": x.get("name")} for x in e.get("shopping_lists") or []
@@ -750,6 +752,27 @@ class TandoorClient:
         """One shopping entry, including old checked ones the list hides."""
         return slim_shopping_entry(await self.request("GET", f"/api/shopping-list-entry/{id}/"))
 
+    async def _category_id(self, name: str) -> int:
+        """An aisle name to its supermarket category id; unknown names are refused."""
+        needle = name.strip().lower()
+        rows = _results(
+            await self.request("GET", "/api/supermarket-category/", params=_q(page_size=200))
+        )
+        hit = next((r for r in rows if (r.get("name") or "").lower() == needle), None)
+        if not hit:
+            known = ", ".join(repr(r.get("name")) for r in rows) or "none yet"
+            raise ValidationError(
+                f"No aisle named {name!r}. Existing aisles: {known}. "
+                "Create it with create_supermarket_category first."
+            )
+        return hit["id"]
+
+    async def _set_food_aisle(self, food_id: int, category_id: int) -> None:
+        """Tandoor keeps the aisle on the food, so this applies to every list."""
+        await self.request(
+            "PATCH", f"/api/food/{food_id}/", body={"supermarket_category": category_id}
+        )
+
     async def create_shopping_entry(
         self,
         amount: float,
@@ -757,8 +780,12 @@ class TandoorClient:
         unit_id: int | None = None,
         checked: bool = False,
         shopping_list_ids: list[int] | None = None,
+        aisle: str | None = None,
     ) -> dict[str, Any]:
         """Add one entry for a food that already exists."""
+        if aisle is not None:
+            # Before the entry, so the response already shows the aisle.
+            await self._set_food_aisle(food_id, await self._category_id(aisle))
         body: dict[str, Any] = {
             "amount": amount, "food": food_id, "unit": unit_id, "checked": checked,
         }
@@ -773,6 +800,11 @@ class TandoorClient:
     ) -> dict[str, Any]:
         """Add several items by name; foods and units are matched or created."""
         cache: dict = {}
+        # An unknown aisle refuses the whole request before anything is written.
+        aisles = {
+            a.strip().lower(): await self._category_id(a)
+            for a in {i["aisle"] for i in items if i.get("aisle")}
+        }
         added, failed = [], []
         for item in items:
             try:
@@ -782,6 +814,10 @@ class TandoorClient:
                     if item.get("unit")
                     else None
                 )
+                if item.get("aisle"):
+                    cid = aisles[item["aisle"].strip().lower()]
+                    if _id(food.get("supermarket_category")) != cid:
+                        await self._set_food_aisle(food["id"], cid)
                 added.append(
                     await self.create_shopping_entry(
                         amount=item.get("amount", 1), food_id=food["id"],
@@ -793,10 +829,23 @@ class TandoorClient:
                 failed.append({"food": item.get("food"), "error": str(err)})
         return {"added": added, "failed": failed}
 
-    async def update_shopping_entry(self, id: int, **fields: Any) -> dict[str, Any]:
-        """Change only the given fields of a shopping entry."""
-        if not fields:
+    async def update_shopping_entry(
+        self, id: int, aisle: str | None = None, **fields: Any
+    ) -> dict[str, Any]:
+        """Change only the given fields of a shopping entry.
+
+        `aisle` sets the aisle of the entry's food, so it applies everywhere.
+        """
+        if not fields and aisle is None:
             raise ValidationError("Give at least one field to change.")
+        if aisle is not None:
+            category_id = await self._category_id(aisle)
+            food_id = fields.get("food_id") or _id(
+                (await self.request("GET", f"/api/shopping-list-entry/{id}/")).get("food")
+            )
+            await self._set_food_aisle(food_id, category_id)
+            if not fields:
+                return await self.get_shopping_entry(id)
         body = {
             {"food_id": "food", "unit_id": "unit", "shopping_list_ids": "shopping_lists"}.get(k, k): v
             for k, v in fields.items()
@@ -836,6 +885,56 @@ class TandoorClient:
                 ],
             },
         )
+
+    async def create_supermarket(
+        self, name: str, description: str | None = None
+    ) -> dict[str, Any]:
+        """Create a store. Add its aisles with add_category_to_supermarket."""
+        body = {"name": name, "category_to_supermarket": []}
+        if description is not None:
+            body["description"] = description
+        made = await self.request("POST", "/api/supermarket/", body=body)
+        return {"id": made.get("id"), "name": made.get("name")}
+
+    async def create_supermarket_category(
+        self, name: str, description: str | None = None
+    ) -> dict[str, Any]:
+        """Create an aisle category, for example Produce."""
+        body = {"name": name}
+        if description is not None:
+            body["description"] = description
+        made = await self.request("POST", "/api/supermarket-category/", body=body)
+        return {"id": made.get("id"), "name": made.get("name")}
+
+    async def add_category_to_supermarket(
+        self, category_id: int, supermarket_id: int, order: int | None = None
+    ) -> dict[str, Any]:
+        """Place an aisle category in a store, at a position in its walking order."""
+        body: dict[str, Any] = {"category": category_id, "supermarket": supermarket_id}
+        if order is not None:
+            body["order"] = order
+        made = await self.request("POST", "/api/supermarket-category-relation/", body=body)
+        return {"id": made.get("id"), "order": made.get("order")}
+
+    async def create_meal_type(
+        self, name: str, order: int | None = None, color: str | None = None,
+        time: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a meal type such as Breakfast. An existing name is returned unchanged."""
+        body = {
+            k: v
+            for k, v in {"name": name, "order": order, "color": color, "time": time}.items()
+            if v is not None
+        }
+        made = await self.request("POST", "/api/meal-type/", body=body)
+        return {"id": made.get("id"), "name": made.get("name"), "order": made.get("order")}
+
+    async def update_meal_type(self, id: int, **fields: Any) -> dict[str, Any]:
+        """Rename or restyle a meal type; only the fields given change."""
+        if not fields:
+            raise ValidationError("Give at least one field to change.")
+        made = await self.request("PATCH", f"/api/meal-type/{id}/", body=fields)
+        return {"id": made.get("id"), "name": made.get("name"), "order": made.get("order")}
 
     async def list_supermarket_categories(self, page=None, page_size=None) -> dict[str, Any]:
         """Aisle categories used to group the shopping list."""

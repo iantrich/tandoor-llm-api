@@ -25,6 +25,14 @@ trimmed to the everyday kitchen workflow.
 
 Requires Tandoor 2.x and Home Assistant 2026.10 or newer.
 
+## Aisles
+
+In Tandoor the aisle belongs to the food, not to a shopping entry. `add_shopping_items`,
+`create_shopping_entry` and `update_shopping_entry` take an optional `aisle` (the
+name of a supermarket category). Setting it changes that food's aisle everywhere,
+so the next list is sorted the same way. An unknown aisle name is refused rather
+than created; make it first with `create_supermarket_category`.
+
 ## What you can do
 
 - **Plan meals:** search recipes by food, keyword or book name, schedule them
@@ -45,8 +53,8 @@ All names are prefixed `tandoor_llm__`.
 |---|---|
 | Recipes | `search_recipes`, `get_recipe`, `create_recipe`, `update_recipe` (**destructive**), `import_recipe_from_url`, `related_recipes`, `list_keywords` |
 | Foods and units | `list_foods`, `get_food`, `create_food`, `list_units`, `parse_ingredient` |
-| Meal plan | `list_meal_types`, `list_meal_plans`, `get_meal_plan`, `create_meal_plan`, `bulk_create_meal_plans`, `update_meal_plan`, `delete_meal_plan` (**destructive**) |
-| Shopping | `list_shopping_lists`, `list_shopping_entries`, `get_shopping_entry`, `add_shopping_items`, `create_shopping_entry`, `update_shopping_entry`, `delete_shopping_entry` (**destructive**), `bulk_check_shopping_entries`, `add_recipe_to_shopping_list`, `list_supermarkets`, `list_supermarket_categories` |
+| Meal plan | `list_meal_types`, `create_meal_type`, `update_meal_type`, `list_meal_plans`, `get_meal_plan`, `create_meal_plan`, `bulk_create_meal_plans`, `update_meal_plan`, `delete_meal_plan` (**destructive**) |
+| Shopping | `list_shopping_lists`, `list_shopping_entries`, `get_shopping_entry`, `add_shopping_items`, `create_shopping_entry`, `update_shopping_entry`, `delete_shopping_entry` (**destructive**), `bulk_check_shopping_entries`, `add_recipe_to_shopping_list`, `list_supermarkets`, `list_supermarket_categories`, `create_supermarket`, `create_supermarket_category`, `add_category_to_supermarket` |
 | Pantry | `list_inventory_locations`, `list_inventory_entries`, `add_inventory_item`, `update_inventory_entry`, `consume_inventory_item`, `move_inventory_item`, `delete_inventory_entry` (**destructive**) |
 | Cook log | `create_cook_log`, `list_cook_logs` |
 
@@ -65,12 +73,12 @@ cooking, and every tool costs the model context.
 
 ## Before you start
 
-Create these in Tandoor first. The tools can list them but not create them:
+Meal types can be created through the tools (`create_meal_type`); nothing can be
+scheduled until one exists. Set these up in Tandoor itself:
 
-- **Meal types** (Settings → Meal Types), such as breakfast, lunch and dinner.
-  Without one, nothing can be scheduled.
-- **A household and inventory locations**, if you want the pantry tools.
-  Tandoor refuses to create a location until your user belongs to a household.
+- **A household and inventory locations**, if you want the pantry tools. Create
+  them in Tandoor itself: creating a location through its API returned a 500 on
+  the instance this was tested against, so there is no tool for it.
 
 ## Known limits
 
