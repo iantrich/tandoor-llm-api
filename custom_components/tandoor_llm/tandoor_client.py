@@ -16,6 +16,7 @@ Tandoor quirks handled here (all learned from the reference implementation):
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import random
@@ -71,6 +72,30 @@ def _q(**kwargs: Any) -> list[tuple[str, str]]:
         for item in value if isinstance(value, (list, tuple)) else [value]:
             pairs.append((key, str(item).lower() if isinstance(item, bool) else str(item)))
     return pairs
+
+
+async def check_public_url(url: str) -> None:
+    """Refuse an image address that is not on the public internet.
+
+    Tandoor fetches the image itself, from inside the user's network, so a link
+    to a router, Home Assistant or a cloud metadata address must not get through.
+    shortcut: Tandoor resolves the name again when it fetches, so a hostile DNS
+    server could answer differently the second time; upgrade by downloading the
+    image here and uploading the bytes.
+    """
+    parts = URL(url)
+    host = (parts.host or "").lower()
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValidationError("The image address must be an http or https URL.")
+    if host == "localhost" or host.endswith((".local", ".internal", ".lan", ".home.arpa")):
+        raise ValidationError("The image address must be on the public internet.")
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, None)
+    except OSError as err:
+        raise ValidationError(f"Could not look up {host}.") from err
+    for info in infos:
+        if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
+            raise ValidationError("The image address must be on the public internet.")
 
 
 def _midnight(value: str) -> str:
@@ -271,14 +296,20 @@ class TandoorClient:
         *,
         params: list[tuple[str, str]] | None = None,
         body: Any = None,
+        form: dict[str, str] | None = None,
     ) -> Any:
         """Send one request, retrying transient failures, and return the JSON."""
         url = f"{self._base_url}{path}"
         headers = {"Authorization": f"Bearer {self._token}"}
         for attempt in range(MAX_RETRIES + 1):
             try:
+                data = None
+                if form:  # a FormData cannot be sent twice, so build one per attempt
+                    data = aiohttp.FormData(default_to_multipart=True)  # Tandoor rejects urlencoded
+                    for key, value in form.items():
+                        data.add_field(key, value)
                 async with self._session.request(
-                    method, url, params=params, json=body, headers=headers,
+                    method, url, params=params, json=body, data=data, headers=headers,
                     timeout=REQUEST_TIMEOUT,
                 ) as resp:
                     status, text = resp.status, await resp.text()
@@ -466,8 +497,11 @@ class TandoorClient:
         waiting_time: int = 0,
         source_url: str | None = None,
         keywords: list[str] | None = None,
+        image_url: str | None = None,
     ) -> dict[str, Any]:
         """Create a recipe; foods, units and keywords are matched by name."""
+        if image_url:
+            await check_public_url(image_url)  # refuse before writing anything
         cache: dict = {}
         body = {
             "name": name, "description": description, "servings": servings or 1,
@@ -479,18 +513,47 @@ class TandoorClient:
         }
         # Tandoor rejects null for text fields it would happily default.
         body = {k: v for k, v in body.items() if v is not None}
-        return slim_recipe(await self.request("POST", "/api/recipe/", body=body))
+        made = await self.request("POST", "/api/recipe/", body=body)
+        return await self._with_image(slim_recipe(made), made["id"], image_url)
 
-    async def update_recipe(self, id: int, **fields: Any) -> dict[str, Any]:
+    async def _with_image(
+        self, recipe: dict[str, Any], recipe_id: int, image_url: str | None
+    ) -> dict[str, Any]:
+        """Attach a photo after the recipe is saved. A photo failure never loses the recipe."""
+        if not image_url:
+            return recipe
+        try:
+            await self.request(
+                "PUT", f"/api/recipe/{recipe_id}/image/", form={"image_url": image_url}
+            )
+        except TandoorAPIError as err:
+            return {**recipe, "image_error": f"The recipe was saved but its photo was not: {err}"}
+        return {**recipe, "image_set": True}
+
+    async def update_recipe(
+        self, id: int, image_url: str | None = None, **fields: Any
+    ) -> dict[str, Any]:
         """Change only the given fields. `steps` and `keywords` replace the lists."""
-        if not fields:
+        if not fields and not image_url:
             raise ValidationError("Give at least one field to change.")
+        if image_url:
+            await check_public_url(image_url)  # refuse before writing anything
         cache: dict = {}
         if "steps" in fields:
             fields["steps"] = await self._steps(fields["steps"], cache)
         if "keywords" in fields:
             fields["keywords"] = await self._keywords(fields["keywords"], cache)
-        return slim_recipe(await self.request("PATCH", f"/api/recipe/{id}/", body=fields))
+        if fields:
+            recipe = slim_recipe(await self.request("PATCH", f"/api/recipe/{id}/", body=fields))
+        else:
+            recipe = await self.get_recipe(id)
+        return await self._with_image(recipe, id, image_url)
+
+    async def delete_recipe(self, id: int) -> dict[str, Any]:
+        """Delete a recipe for good. Tandoor also removes its meal plan entries, cook log and shopping links."""
+        recipe = await self.request("GET", f"/api/recipe/{id}/")
+        await self.request("DELETE", f"/api/recipe/{id}/")
+        return {"deleted": True, "id": id, "name": recipe.get("name")}
 
     async def import_recipe_from_url(self, url: str) -> dict[str, Any]:
         """Scrape a page with Tandoor's own scraper and save the result."""
@@ -516,6 +579,12 @@ class TandoorClient:
             for s in scraped["steps"]
         ]
         keywords = [k.get("name") or k.get("label") for k in scraped.get("keywords") or []]
+        image_url = scraped.get("image_url")
+        if image_url:
+            try:
+                await check_public_url(image_url)
+            except ValidationError:
+                image_url = None  # the page's photo is a bonus; do not lose the recipe
         return await self.create_recipe(
             name=scraped["name"],
             description=scraped.get("description"),
@@ -526,6 +595,7 @@ class TandoorClient:
             source_url=scraped.get("source_url") or url,
             keywords=[k for k in keywords if k],
             steps=steps,
+            image_url=image_url,
         )
 
     async def related_recipes(self, id: int) -> dict[str, Any]:

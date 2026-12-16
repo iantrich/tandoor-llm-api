@@ -15,6 +15,7 @@ from custom_components.tandoor_llm.tandoor_client import (  # noqa: E402
     TandoorAuthError,
     TandoorClient,
     ValidationError,
+    check_public_url,
     normalize_url,
 )
 
@@ -311,6 +312,100 @@ async def test_create_tools_post_the_right_bodies(client):
     assert bodies["/api/supermarket-category-relation/"] == {"category": 8, "supermarket": 2, "order": 1}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "http://192.168.68.94:8090/x.jpg", "http://127.0.0.1/x.jpg", "http://localhost/x.jpg",
+    "http://169.254.169.254/latest/meta-data", "http://10.0.0.5/x.jpg", "http://[::1]/x.jpg",
+    "http://printer.local/x.jpg", "http://100.64.0.1/x.jpg", "ftp://93.184.216.34/x.jpg", "not a url",
+])
+async def test_image_guard_refuses_private_and_odd_addresses(url):
+    with pytest.raises(ValidationError):
+        await check_public_url(url)
+
+
+@pytest.mark.asyncio
+async def test_image_guard_allows_a_public_address():
+    await check_public_url("https://93.184.216.34/photo.jpg")
+
+
+def recipe_api(fail_image=False):
+    async def api(method, path, **kw):
+        if path.endswith("/image/"):
+            if fail_image:
+                raise TandoorAPIError(400, "Tandoor returned 400: could not fetch")
+            return {"image": "/media/x.jpg"}
+        if method == "POST" and path == "/api/recipe/":
+            return {"id": 9, "name": kw["body"]["name"], "steps": []}
+        return {"id": 9, "name": "Soup", "steps": []}
+    return api
+
+
+@pytest.mark.asyncio
+async def test_create_recipe_uploads_the_photo_after_saving(client):
+    client.request.side_effect = recipe_api()
+    out = await client.create_recipe(name="Soup", steps=[{"instruction": "Heat"}], image_url="https://93.184.216.34/p.jpg")
+    assert [c for c in calls(client) if c[0] != "GET"] == [("POST", "/api/recipe/"), ("PUT", "/api/recipe/9/image/")]
+    put = client.request.await_args_list[-1]
+    assert put.kwargs["form"] == {"image_url": "https://93.184.216.34/p.jpg"}
+    assert out["image_set"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_bad_image_address_refuses_before_any_write(client):
+    for call in (client.create_recipe(name="Soup", steps=[], image_url="http://192.168.1.1/x.jpg"),
+                 client.update_recipe(9, name="Soup", image_url="http://localhost/x.jpg")):
+        with pytest.raises(ValidationError):
+            await call
+    client.request.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_photo_does_not_lose_the_recipe(client):
+    client.request.side_effect = recipe_api(fail_image=True)
+    out = await client.create_recipe(name="Soup", steps=[{"instruction": "Heat"}], image_url="https://93.184.216.34/p.jpg")
+    assert out["id"] == 9 and "photo was not" in out["image_error"] and "image_set" not in out
+
+
+@pytest.mark.asyncio
+async def test_update_recipe_can_set_only_the_photo(client):
+    client.request.side_effect = recipe_api()
+    out = await client.update_recipe(9, image_url="https://93.184.216.34/p.jpg")
+    assert ("PATCH", "/api/recipe/9/") not in calls(client)
+    assert out["image_set"] is True and out["name"] == "Soup"
+
+
+@pytest.mark.asyncio
+async def test_import_copies_the_page_photo_but_skips_an_unsafe_one(client):
+    scraped = {"name": "Pancakes", "steps": [{"instruction": "Mix", "ingredients": []}]}
+
+    async def api(method, path, **kw):
+        if path == "/api/recipe-from-source/":
+            return {"recipe": {**scraped, "image_url": IMAGE[0]}}
+        return await recipe_api()(method, path, **kw)
+
+    client.request.side_effect = api
+    IMAGE = ["https://93.184.216.34/pancakes.jpg"]
+    assert (await client.import_recipe_from_url("https://example.com/r"))["image_set"] is True
+    IMAGE[0] = "http://192.168.68.1/pancakes.jpg"
+    out = await client.import_recipe_from_url("https://example.com/r")
+    assert out["id"] == 9 and "image_set" not in out and "image_error" not in out
+
+
+@pytest.mark.asyncio
+async def test_delete_recipe_reports_what_went(client):
+    client.request.side_effect = [{"id": 9, "name": "Soup"}, None]
+    assert await client.delete_recipe(9) == {"deleted": True, "id": 9, "name": "Soup"}
+    assert calls(client) == [("GET", "/api/recipe/9/"), ("DELETE", "/api/recipe/9/")]
+
+
+@pytest.mark.asyncio
+async def test_delete_recipe_that_does_not_exist_deletes_nothing(client):
+    client.request.side_effect = TandoorAPIError(404, "Tandoor returned 404")
+    with pytest.raises(TandoorAPIError):
+        await client.delete_recipe(9)
+    assert calls(client) == [("GET", "/api/recipe/9/")]
+
+
 # --- the HTTP layer itself, against a real local server --------------------
 
 
@@ -407,3 +502,26 @@ async def test_create_recipe_sends_no_nulls(client):
     await client.create_recipe(name="Plain", steps=[{"instruction": "Cook"}])
     body = client.request.await_args_list[-1].kwargs["body"]
     assert None not in body.values() and "servings_text" not in body
+
+
+@pytest.mark.asyncio
+async def test_form_fields_are_sent_as_a_form_and_can_be_retried(serve, monkeypatch):
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    seen, seen_types = [], []
+
+    async def handle(request):
+        seen.append(await request.post())
+        seen_types.append(request.content_type)
+        return web.Response(status=503) if len(seen) == 1 else web.json_response({"ok": 1})
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", handle)
+    server = TestServer(app)
+    await server.start_server()
+    async with aiohttp.ClientSession() as session:
+        client = TandoorClient(session, str(server.make_url("/")), "SECRET")
+        assert await client.request("PUT", "/api/recipe/1/image/", form={"image_url": "https://x/y.jpg"}) == {"ok": 1}
+    await server.close()
+    assert [dict(p) for p in seen] == [{"image_url": "https://x/y.jpg"}] * 2
+    assert seen_types and all(t.startswith("multipart/") for t in seen_types)
+    assert seen_types and all(t.startswith("multipart/") for t in seen_types)

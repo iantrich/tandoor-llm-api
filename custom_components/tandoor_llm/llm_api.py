@@ -54,9 +54,12 @@ API_PROMPT = (
     "(list_foods, list_units, list_inventory_locations; create_food if the "
     "food is missing). consume_inventory_item uses stock up without deleting "
     "the entry.\n"
-    "To save a recipe from a link, call import_recipe_from_url. To change a "
-    "recipe, read it with get_recipe first and confirm the change with the "
-    "user; sending steps to update_recipe replaces all of them.\n"
+    "To save a recipe from a link, call import_recipe_from_url (it also copies "
+    "the page's photo). create_recipe and update_recipe take an image_url for a "
+    "photo from the web; a photo attached to the chat cannot be uploaded. "
+    "delete_recipe is permanent: confirm with the user first.\n"
+    "To change a recipe, read it with get_recipe first and confirm the change "
+    "with the user; sending steps to update_recipe replaces all of them.\n"
     "After cooking something, offer to record it with create_cook_log."
 )
 
@@ -127,6 +130,11 @@ PAGE = {
     O("page_size", "Results per page."): ID,
 }
 DATE_HELP = "Date as YYYY-MM-DD."
+IMAGE_HELP = (
+    "Address of a photo on the public internet (http or https). Tandoor fetches "
+    "it and uses it as the recipe photo. Addresses on a home or local network "
+    "are refused. A photo attached to the chat cannot be passed here."
+)
 AISLE_HELP = (
     "Aisle name from list_supermarket_categories. Tandoor keeps the aisle on "
     "the food, so this changes it for that food everywhere, not just this "
@@ -234,6 +242,7 @@ TOOLS: list[type[TandoorTool]] = [
             O("waiting_time", "Passive time in minutes, e.g. baking."): ID,
             O("source_url", "Web address the recipe came from."): str,
             O("keywords", "Keyword names."): [str],
+            O("image_url", IMAGE_HELP): str,
         },
         WRITE_ADDITIVE,
     ),
@@ -255,7 +264,17 @@ TOOLS: list[type[TandoorTool]] = [
             O("source_url", "Web address the recipe came from."): str,
             O("keywords", "Keyword names; replaces the list."): [str],
             O("steps", "Replaces ALL steps."): [_STEP],
+            O("image_url", IMAGE_HELP): str,
         },
+        WRITE_DESTRUCTIVE,
+    ),
+    _tool(
+        "delete_recipe",
+        "Delete a Tandoor recipe",
+        "Permanently delete a recipe. This cannot be undone from here, and Tandoor "
+        "also removes the recipe's meal plan entries, cook log and shopping links. "
+        "Read the recipe and get the user's explicit confirmation first.",
+        {R("id", "Recipe ID, from search_recipes."): ID},
         WRITE_DESTRUCTIVE,
     ),
     _tool(
