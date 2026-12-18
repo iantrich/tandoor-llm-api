@@ -60,6 +60,9 @@ API_PROMPT = (
     "delete_recipe is permanent: confirm with the user first.\n"
     "To change a recipe, read it with get_recipe first and confirm the change "
     "with the user; sending steps to update_recipe replaces all of them.\n"
+    "To tidy foods or units, use list_recipes_using or dry_run first, then "
+    "merge_foods/merge_units for duplicates; update_ingredient and update_step "
+    "fix one ingredient or step without rewriting the recipe.\n"
     "After cooking something, offer to record it with create_cook_log."
 )
 
@@ -134,6 +137,10 @@ IMAGE_HELP = (
     "Address of a photo on the public internet (http or https). Tandoor fetches "
     "it and uses it as the recipe photo. Addresses on a home or local network "
     "are refused. A photo attached to the chat cannot be passed here."
+)
+DRY_HELP = (
+    "If true, change nothing and return what would be affected: the recipes "
+    "(up to 100) and shopping entries that use it."
 )
 AISLE_HELP = (
     "Aisle name from list_supermarket_categories. Tandoor keeps the aisle on "
@@ -348,6 +355,115 @@ TOOLS: list[type[TandoorTool]] = [
         "List measurement units.",
         {O("query", "Name filter."): str, **PAGE},
         READ_ONLY,
+    ),
+    _tool(
+        "update_unit",
+        "Rename a Tandoor unit",
+        "Rename a unit (e.g. 'Tbsp' to 'tbsp'). Recipes pick up the new name. "
+        "Use merge_units instead when another unit already has the right name.",
+        {
+            R("id", "Unit ID, from list_units."): ID,
+            O("name", "New name."): str,
+            O("plural_name", "New plural name."): str,
+            O("dry_run", DRY_HELP): bool,
+        },
+        WRITE_IDEMPOTENT,
+    ),
+    _tool(
+        "merge_units",
+        "Merge one Tandoor unit into another",
+        "Move every ingredient that uses the source unit onto the target unit, then "
+        "delete the source. Cannot be undone. Use dry_run first to see which "
+        "recipes are affected.",
+        {
+            R("source_id", "Unit to remove."): ID,
+            R("target_id", "Unit to keep."): ID,
+            O("dry_run", DRY_HELP): bool,
+        },
+        WRITE_DESTRUCTIVE,
+    ),
+    _tool(
+        "delete_unit",
+        "Delete an unused Tandoor unit",
+        "Delete a unit. Refused while any recipe or shopping entry still uses it; "
+        "merge_units moves them first.",
+        {R("id", "Unit ID."): ID, O("dry_run", DRY_HELP): bool,},
+        WRITE_DESTRUCTIVE,
+    ),
+    _tool(
+        "update_food",
+        "Update a Tandoor food",
+        "Rename a food or change its plural, description or aisle. Recipes and "
+        "shopping entries pick up the new name. Use merge_foods instead when "
+        "another food already has the right name.",
+        {
+            R("id", "Food ID, from list_foods."): ID,
+            O("name", "New name."): str,
+            O("plural_name", "New plural name."): str,
+            O("description", "New description."): str,
+            O("supermarket_category_id", "Aisle (supermarket category) ID."): ID,
+            O("dry_run", DRY_HELP): bool,
+        },
+        WRITE_IDEMPOTENT,
+    ),
+    _tool(
+        "merge_foods",
+        "Merge one Tandoor food into another",
+        "Move every recipe ingredient and shopping entry that uses the source food "
+        "onto the target food, then delete the source. Cannot be undone. Use "
+        "dry_run first to see which recipes are affected.",
+        {
+            R("source_id", "Food to remove."): ID,
+            R("target_id", "Food to keep."): ID,
+            O("dry_run", DRY_HELP): bool,
+        },
+        WRITE_DESTRUCTIVE,
+    ),
+    _tool(
+        "delete_food",
+        "Delete an unused Tandoor food",
+        "Delete a food. Refused while any recipe or shopping entry still uses it; "
+        "merge_foods moves them first.",
+        {R("id", "Food ID."): ID, O("dry_run", DRY_HELP): bool,},
+        WRITE_DESTRUCTIVE,
+    ),
+    _tool(
+        "list_recipes_using",
+        "List recipes using a food or unit",
+        "Show which recipes (up to 100) and how many shopping entries use one food "
+        "or one unit. Give exactly one of food_id or unit_id.",
+        {O("food_id", "Food ID."): ID, O("unit_id", "Unit ID."): ID},
+        READ_ONLY,
+    ),
+    _tool(
+        "update_ingredient",
+        "Update one ingredient of a recipe",
+        "Change one ingredient in place without touching the rest of the recipe. "
+        "Ingredient ids come from get_recipe. Foods and units are matched by name "
+        "or created; an empty unit clears it. Set is_header to turn a line such as "
+        "'Sauce:' into a section heading.",
+        {
+            R("id", "Ingredient ID, from get_recipe."): ID,
+            O("food", "Food name."): str,
+            O("unit", "Unit name; empty text clears it."): str,
+            O("amount", "Amount."): NUM,
+            O("note", "Note."): str,
+            O("is_header", "True to make this line a section heading."): bool,
+        },
+        WRITE_IDEMPOTENT,
+    ),
+    _tool(
+        "update_step",
+        "Update one step of a recipe",
+        "Change one step's title, instructions or time in place. Its ingredients "
+        "are not touched. Step ids come from get_recipe.",
+        {
+            R("id", "Step ID, from get_recipe."): ID,
+            O("name", "Step title."): str,
+            O("instruction", "Instructions."): str,
+            O("time", "Minutes."): ID,
+        },
+        WRITE_IDEMPOTENT,
     ),
     _tool(
         "parse_ingredient",

@@ -16,6 +16,7 @@ from custom_components.tandoor_llm.tandoor_client import (  # noqa: E402
     TandoorClient,
     ValidationError,
     check_public_url,
+    slim_recipe,
     normalize_url,
 )
 
@@ -404,6 +405,124 @@ async def test_delete_recipe_that_does_not_exist_deletes_nothing(client):
     with pytest.raises(TandoorAPIError):
         await client.delete_recipe(9)
     assert calls(client) == [("GET", "/api/recipe/9/")]
+
+
+def usage_api(recipes=(), entries=(), extra=None):
+    """A Tandoor stand-in for the cleanup tools."""
+    async def api(method, path, **kw):
+        if path == "/api/recipe/":
+            rows = [{"id": i, "name": n} for i, n in recipes]
+            return {"count": len(rows), "results": rows}
+        if path == "/api/shopping-list-entry/":
+            return {"count": len(entries), "results": list(entries)}
+        if extra and (method, path) in extra:
+            return extra[(method, path)]
+        if method == "GET" and path.startswith("/api/unit/"):
+            return {"id": int(path.split("/")[3]), "name": "Tbsp"}
+        if method == "GET" and path.startswith("/api/food/"):
+            return {"id": int(path.split("/")[3]), "name": "sugar"}
+        return {"id": 1, "name": "x"}
+    return api
+
+
+@pytest.mark.asyncio
+async def test_merge_calls_tandoors_merge_route_and_names_both_sides(client):
+    client.request.side_effect = usage_api()
+    out = await client.merge_units(3, 4)
+    assert ("PUT", "/api/unit/3/merge/4/") in calls(client)
+    assert out["merged"] and out["source"]["id"] == 3 and out["target"]["id"] == 4
+
+
+@pytest.mark.asyncio
+async def test_merge_dry_run_writes_nothing_and_counts_usage(client):
+    client.request.side_effect = usage_api(
+        recipes=[(1, "Soup"), (2, "Stew")],
+        entries=[{"id": 9, "food": {"id": 3}}, {"id": 8, "food": {"id": 5}}],
+    )
+    out = await client.merge_foods(3, 4, dry_run=True)
+    assert all(m == "GET" for m, _ in calls(client))
+    assert out["recipes_affected"] == 2 and out["shopping_entries_affected"] == 1
+
+
+@pytest.mark.asyncio
+async def test_merging_a_thing_into_itself_is_refused(client):
+    with pytest.raises(ValidationError):
+        await client.merge_foods(3, 3)
+    client.request.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_is_refused_while_in_use(client):
+    client.request.side_effect = usage_api(recipes=[(1, "Soup")])
+    with pytest.raises(ValidationError, match="Merge it"):
+        await client.delete_food(3)
+    assert not any(m == "DELETE" for m, _ in calls(client))
+
+
+@pytest.mark.asyncio
+async def test_delete_unused_unit_goes_through(client):
+    client.request.side_effect = usage_api()
+    assert (await client.delete_unit(3))["deleted"] is True
+    assert ("DELETE", "/api/unit/3/") in calls(client)
+
+
+@pytest.mark.asyncio
+async def test_rename_sends_only_given_fields_and_dry_run_sends_none(client):
+    client.request.side_effect = usage_api()
+    await client.update_unit(3, name="tbsp")
+    patch = next(c for c in client.request.await_args_list if c.args[0] == "PATCH")
+    assert patch.kwargs["body"] == {"name": "tbsp"}
+    client.request.reset_mock()
+    out = await client.update_food(3, name="sugar", supermarket_category_id=2, dry_run=True)
+    assert not any(m == "PATCH" for m, _ in calls(client)) and out["changes"]["supermarket_category"] == 2
+    with pytest.raises(ValidationError):
+        await client.update_food(3)
+
+
+@pytest.mark.asyncio
+async def test_list_recipes_using_needs_exactly_one_id(client):
+    client.request.side_effect = usage_api(recipes=[(1, "Soup")])
+    assert (await client.list_recipes_using(unit_id=3))["recipes"] == [{"id": 1, "name": "Soup"}]
+    for kw in ({}, {"food_id": 1, "unit_id": 2}):
+        with pytest.raises(ValidationError):
+            await client.list_recipes_using(**kw)
+
+
+@pytest.mark.asyncio
+async def test_update_ingredient_patches_one_ingredient_only(client):
+    async def api(method, path, **kw):
+        if method == "GET":
+            return {"results": [{"id": 6, "name": "chicken breast"}]}
+        return {"id": 11, "food": {"name": "chicken breast"}, "unit": None, "amount": 2, "is_header": False}
+
+    client.request.side_effect = api
+    out = await client.update_ingredient(11, food="chicken breast", unit="", is_header=False)
+    patch = next(c for c in client.request.await_args_list if c.args[0] == "PATCH")
+    assert patch.args[1] == "/api/ingredient/11/"
+    assert patch.kwargs["body"]["unit"] is None and patch.kwargs["body"]["food"]["id"] == 6
+    assert out["food"] == "chicken breast" and out["unit"] is None
+    with pytest.raises(ValidationError):
+        await client.update_ingredient(11)
+
+
+@pytest.mark.asyncio
+async def test_update_step_patches_only_given_fields(client):
+    client.request.return_value = {"id": 4, "name": "Sauce", "instruction": "Mix", "time": 0}
+    out = await client.update_step(4, name="Sauce")
+    assert client.request.await_args.args[:2] == ("PATCH", "/api/step/4/")
+    assert client.request.await_args.kwargs["body"] == {"name": "Sauce"} and out["name"] == "Sauce"
+    with pytest.raises(ValidationError):
+        await client.update_step(4)
+
+
+def test_recipe_slim_exposes_step_ids_and_real_header_flags():
+    r = slim_recipe({"id": 1, "steps": [{"id": 8, "ingredients": [{"id": 3, "is_header": None}]}]})
+    assert r["steps"][0]["id"] == 8 and r["steps"][0]["ingredients"][0]["is_header"] is False
+
+
+def test_search_results_show_keywords_even_when_tandoor_sends_only_labels():
+    from custom_components.tandoor_llm.tandoor_client import slim_overview
+    assert slim_overview({"keywords": [{"id": 4, "label": "Pizza"}, {"id": 5, "name": "easy"}]})["keywords"] == ["Pizza", "easy"]
 
 
 # --- the HTTP layer itself, against a real local server --------------------

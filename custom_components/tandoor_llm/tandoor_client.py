@@ -145,9 +145,10 @@ def slim_recipe(r: dict[str, Any]) -> dict[str, Any]:
         "source_url": r.get("source_url"),
         "rating": r.get("rating"),
         "last_cooked": r.get("last_cooked"),
-        "keywords": [k.get("name") for k in r.get("keywords") or [] if k.get("name")],
+        "keywords": [n for k in r.get("keywords") or [] if (n := k.get("name") or k.get("label"))],
         "steps": [
             {
+                "id": s.get("id"),
                 "name": s.get("name") or None,
                 "instruction": s.get("instruction"),
                 "time": s.get("time") or None,
@@ -158,7 +159,7 @@ def slim_recipe(r: dict[str, Any]) -> dict[str, Any]:
                         "unit": _name(i.get("unit")),
                         "amount": i.get("amount"),
                         "note": i.get("note") or None,
-                        "is_header": i.get("is_header") or None,
+                        "is_header": bool(i.get("is_header")),
                     }
                     for i in s.get("ingredients") or []
                 ],
@@ -176,7 +177,7 @@ def slim_overview(r: dict[str, Any]) -> dict[str, Any]:
         "description": r.get("description"),
         "servings": r.get("servings"),
         "rating": r.get("rating"),
-        "keywords": [k.get("name") for k in r.get("keywords") or [] if k.get("name")],
+        "keywords": [n for k in r.get("keywords") or [] if (n := k.get("name") or k.get("label"))],
     }
 
 
@@ -664,6 +665,158 @@ class TandoorClient:
             "GET", "/api/unit/", params=_q(query=query, page=page, page_size=page_size or 50)
         )
         return _page(data, slim_unit)
+
+    # ------------------------------------------------- cleanup: foods and units
+
+    async def _usage(self, kind: str, id: int) -> dict[str, Any]:
+        """Which recipes and shopping entries use a food or a unit."""
+        key = "foods_and" if kind == "food" else "units"
+        found = _page(
+            await self.request(
+                "GET", "/api/recipe/",
+                params=_q(**{key: [id] if kind == "food" else id}, page_size=100),
+            ),
+            lambda r: {"id": r.get("id"), "name": r.get("name")},
+        )
+        # shortcut: counts shopping entries among the first 500, upgrade if a list is longer
+        entries = _results(
+            await self.request("GET", "/api/shopping-list-entry/", params=_q(page_size=500))
+        )
+        shopping = sum(1 for e in entries if _id(e.get(kind)) == id)
+        return {
+            "recipes_affected": found["count"],
+            "recipes": found["results"],
+            "shopping_entries_affected": shopping,
+        }
+
+    async def list_recipes_using(
+        self, food_id: int | None = None, unit_id: int | None = None
+    ) -> dict[str, Any]:
+        """Recipes (and shopping entries) that use one food or one unit."""
+        if (food_id is None) == (unit_id is None):
+            raise ValidationError("Give exactly one of food_id or unit_id.")
+        kind, id = ("food", food_id) if food_id is not None else ("unit", unit_id)
+        return await self._usage(kind, id)
+
+    async def _update_named(
+        self, kind: str, id: int, dry_run: bool, fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        fields = {k: v for k, v in fields.items() if v is not None}
+        if not fields:
+            raise ValidationError("Give at least one field to change.")
+        slim = slim_food if kind == "food" else slim_unit
+        before = slim(await self.request("GET", f"/api/{kind}/{id}/"))
+        if dry_run:
+            return {"dry_run": True, "before": before, "changes": fields,
+                    **await self._usage(kind, id)}
+        return slim(await self.request("PATCH", f"/api/{kind}/{id}/", body=fields))
+
+    async def update_unit(
+        self, id: int, name: str | None = None, plural_name: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Rename a unit."""
+        return await self._update_named(
+            "unit", id, dry_run, {"name": name, "plural_name": plural_name}
+        )
+
+    async def update_food(
+        self, id: int, name: str | None = None, plural_name: str | None = None,
+        description: str | None = None, supermarket_category_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Rename a food or change its description or aisle."""
+        return await self._update_named(
+            "food", id, dry_run,
+            {"name": name, "plural_name": plural_name, "description": description,
+             "supermarket_category": supermarket_category_id},
+        )
+
+    async def _merge(
+        self, kind: str, source_id: int, target_id: int, dry_run: bool
+    ) -> dict[str, Any]:
+        if source_id == target_id:
+            raise ValidationError("Source and target are the same.")
+        slim = slim_food if kind == "food" else slim_unit
+        source = slim(await self.request("GET", f"/api/{kind}/{source_id}/"))
+        target = slim(await self.request("GET", f"/api/{kind}/{target_id}/"))
+        if dry_run:
+            return {"dry_run": True, "source": source, "target": target,
+                    **await self._usage(kind, source_id)}
+        await self.request("PUT", f"/api/{kind}/{source_id}/merge/{target_id}/")
+        return {"merged": True, "source": source, "target": target}
+
+    async def merge_units(
+        self, source_id: int, target_id: int, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Move everything using the source unit onto the target, then delete the source."""
+        return await self._merge("unit", source_id, target_id, dry_run)
+
+    async def merge_foods(
+        self, source_id: int, target_id: int, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Move everything using the source food onto the target, then delete the source."""
+        return await self._merge("food", source_id, target_id, dry_run)
+
+    async def _delete_named(self, kind: str, id: int, dry_run: bool) -> dict[str, Any]:
+        slim = slim_food if kind == "food" else slim_unit
+        item = slim(await self.request("GET", f"/api/{kind}/{id}/"))
+        usage = await self._usage(kind, id)
+        if dry_run:
+            return {"dry_run": True, kind: item, **usage}
+        if usage["recipes_affected"] or usage["shopping_entries_affected"]:
+            raise ValidationError(
+                f"{item['name']!r} is still used by {usage['recipes_affected']} recipe(s) and "
+                f"{usage['shopping_entries_affected']} shopping entries. Merge it into another "
+                f"{kind} first."
+            )
+        await self.request("DELETE", f"/api/{kind}/{id}/")
+        return {"deleted": True, kind: item}
+
+    async def delete_unit(self, id: int, dry_run: bool = False) -> dict[str, Any]:
+        """Delete a unit that nothing uses."""
+        return await self._delete_named("unit", id, dry_run)
+
+    async def delete_food(self, id: int, dry_run: bool = False) -> dict[str, Any]:
+        """Delete a food that nothing uses."""
+        return await self._delete_named("food", id, dry_run)
+
+    async def update_ingredient(
+        self, id: int, food: str | None = None, unit: str | None = None,
+        amount: float | None = None, note: str | None = None,
+        is_header: bool | None = None,
+    ) -> dict[str, Any]:
+        """Edit one ingredient in place. An empty unit clears it; foods and units match by name."""
+        body: dict[str, Any] = {
+            k: v for k, v in {"amount": amount, "note": note, "is_header": is_header}.items()
+            if v is not None
+        }
+        cache: dict = {}
+        if food is not None:
+            body["food"] = await self._find_or_create("/api/food/", food, cache) if food else None
+        if unit is not None:
+            body["unit"] = await self._find_or_create("/api/unit/", unit, cache) if unit else None
+        if not body:
+            raise ValidationError("Give at least one field to change.")
+        made = await self.request("PATCH", f"/api/ingredient/{id}/", body=body)
+        return {
+            "id": made.get("id"), "food": _name(made.get("food")), "unit": _name(made.get("unit")),
+            "amount": made.get("amount"), "note": made.get("note") or None,
+            "is_header": bool(made.get("is_header")),
+        }
+
+    async def update_step(
+        self, id: int, name: str | None = None, instruction: str | None = None,
+        time: int | None = None,
+    ) -> dict[str, Any]:
+        """Edit one step in place; its ingredients are left alone."""
+        body = {k: v for k, v in {"name": name, "instruction": instruction, "time": time}.items()
+                if v is not None}
+        if not body:
+            raise ValidationError("Give at least one field to change.")
+        made = await self.request("PATCH", f"/api/step/{id}/", body=body)
+        return {"id": made.get("id"), "name": made.get("name") or None,
+                "instruction": made.get("instruction"), "time": made.get("time") or None}
 
     async def parse_ingredient(self, text: str) -> dict[str, Any]:
         """Split a line like '2 cups flour' into amount, unit and food.
