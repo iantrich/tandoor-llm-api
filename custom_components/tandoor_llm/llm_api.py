@@ -60,6 +60,11 @@ API_PROMPT = (
     "delete_recipe is permanent: confirm with the user first.\n"
     "To change a recipe, read it with get_recipe first and confirm the change "
     "with the user; sending steps to update_recipe replaces all of them.\n"
+    "To audit the library, call audit_library (counts), then again with a "
+    "category to list items; read many recipes at once with get_recipes. Its "
+    "duplicate and unused findings are suggestions: confirm with the user before "
+    "merging or deleting. To add, remove or move one ingredient or step without "
+    "rewriting the recipe, use edit_steps.\n"
     "To tidy foods or units, use list_recipes_using or dry_run first, then "
     "merge_foods/merge_units for duplicates; update_ingredient and update_step "
     "fix one ingredient or step without rewriting the recipe.\n"
@@ -232,6 +237,63 @@ TOOLS: list[type[TandoorTool]] = [
         "Read one recipe with its steps and ingredients.",
         {R("id", "Recipe ID, from search_recipes."): ID},
         READ_ONLY,
+    ),
+    _tool(
+        "get_recipes",
+        "Get several Tandoor recipes",
+        "Read up to 25 recipes with steps and ingredients in one call. A recipe "
+        "that cannot be read comes back with an error instead of failing the rest.",
+        {R("ids", "Recipe IDs, from search_recipes."): [ID]},
+        READ_ONLY,
+    ),
+    _tool(
+        "audit_library",
+        "Audit the recipe library",
+        "Rule-based health check; changes nothing. With no category it returns "
+        "how many findings each check has (missing times, servings problems, "
+        "missing source or keywords, amounts repeated in step text, waiting time "
+        "that looks like hours, unused or aisle-less foods, duplicate foods, "
+        "units and recipes). Call again with a category name to list its items.",
+        {
+            O("category", "A check name from the counts, to list its findings."): str,
+            **PAGE,
+        },
+        READ_ONLY,
+    ),
+    _tool(
+        "edit_steps",
+        "Add, remove or move steps and ingredients",
+        "Change the structure of one recipe without rewriting it: operations run "
+        "in order and the recipe is written once; if any is invalid nothing "
+        "changes. Step titles, files and sub-recipes are kept. Ids come from "
+        "get_recipe and change after the write, so read the recipe again. "
+        "Each operation has `op` plus: add_ingredient (step_id, food, unit, "
+        "amount, note, position), add_header (step_id, note, position), "
+        "remove_ingredient (ingredient_id), move_ingredient (ingredient_id, "
+        "step_id, position), add_step (instruction, name, time, ingredients, "
+        "position), remove_step (step_id), move_step (step_id, position). "
+        "position counts from 0; omit it to put the item last.",
+        {
+            R("recipe_id", "Recipe ID."): ID,
+            R("operations", "Operations to apply in order."): [
+                {
+                    R("op", "add_ingredient, add_header, remove_ingredient, "
+                            "move_ingredient, add_step, remove_step or move_step."): str,
+                    O("step_id", "Step ID."): ID,
+                    O("ingredient_id", "Ingredient ID."): ID,
+                    O("position", "Place to insert, from 0."): ID,
+                    O("food", "Food name."): str,
+                    O("unit", "Unit name."): str,
+                    O("amount", "Amount."): NUM,
+                    O("note", "Note, or heading text for add_header."): str,
+                    O("instruction", "Step instructions."): str,
+                    O("name", "Step title."): str,
+                    O("time", "Step minutes."): ID,
+                    O("ingredients", "Ingredients of a new step."): [_INGREDIENT],
+                }
+            ],
+        },
+        WRITE_IDEMPOTENT,
     ),
     _tool(
         "create_recipe",

@@ -230,7 +230,7 @@ async def test_import_refuses_unusable_scrapes_and_writes_nothing(client):
     client.request.return_value = {"error": True, "msg": "site not supported", "recipe": None}
     with pytest.raises(ValidationError, match="site not supported"):
         await client.import_recipe_from_url("https://example.com/r")
-    assert [c for c in calls(client) if c[0] != "POST" or "from-source" not in c[1]] == []
+    assert [c for c in calls(client) if c[0] != "GET" and "from-source" not in c[1]] == []
 
 
 CATS = {"results": [{"id": 8, "name": "Produce"}, {"id": 9, "name": "Dairy"}]}

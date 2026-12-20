@@ -51,14 +51,14 @@ All names are prefixed `tandoor_llm__`.
 
 | Area | Tools |
 |---|---|
-| Recipes | `search_recipes`, `get_recipe`, `create_recipe`, `update_recipe` (**destructive**), `delete_recipe` (**destructive**), `update_ingredient`, `update_step`, `import_recipe_from_url`, `related_recipes`, `list_keywords` |
+| Recipes | `search_recipes`, `get_recipe`, `create_recipe`, `update_recipe` (**destructive**), `delete_recipe` (**destructive**), `update_ingredient`, `update_step`, `get_recipes`, `audit_library`, `edit_steps`, `import_recipe_from_url`, `related_recipes`, `list_keywords` |
 | Foods and units | `list_foods`, `get_food`, `create_food`, `update_food`, `merge_foods` (**destructive**), `delete_food` (**destructive**), `list_units`, `update_unit`, `merge_units` (**destructive**), `delete_unit` (**destructive**), `list_recipes_using`, `parse_ingredient` |
 | Meal plan | `list_meal_types`, `create_meal_type`, `update_meal_type`, `list_meal_plans`, `get_meal_plan`, `create_meal_plan`, `bulk_create_meal_plans`, `update_meal_plan`, `delete_meal_plan` (**destructive**) |
 | Shopping | `list_shopping_lists`, `list_shopping_entries`, `get_shopping_entry`, `add_shopping_items`, `create_shopping_entry`, `update_shopping_entry`, `delete_shopping_entry` (**destructive**), `bulk_check_shopping_entries`, `add_recipe_to_shopping_list`, `list_supermarkets`, `list_supermarket_categories`, `create_supermarket`, `create_supermarket_category`, `add_category_to_supermarket` |
 | Pantry | `list_inventory_locations`, `list_inventory_entries`, `add_inventory_item`, `update_inventory_entry`, `consume_inventory_item`, `move_inventory_item`, `delete_inventory_entry` (**destructive**) |
 | Cook log | `create_cook_log`, `list_cook_logs` |
 
-Cleaning up messy foods and units: the merge, rename and delete tools take `dry_run` to preview which recipes and shopping entries they would touch. Deleting a food or unit is refused while anything still uses it. `update_ingredient` and `update_step` edit one ingredient or step in place (ids come from `get_recipe`), so a fix does not rewrite the whole recipe.
+Cleaning up messy foods and units: the merge, rename and delete tools take `dry_run` to preview which recipes and shopping entries they would touch. Deleting a food or unit is refused while anything still uses it. `update_ingredient` and `update_step` edit one ingredient or step in place (ids come from `get_recipe`), so a fix does not rewrite the whole recipe. `get_recipes` reads up to 25 recipes per call. `audit_library` is a rule-based health check (counts first, then drill into a category): missing times or source, servings problems, amounts repeated in step text, waiting time that looks like hours, unused or aisle-less foods, and duplicate foods, units and recipes. Its findings are suggestions only. `edit_steps` adds, removes or moves ingredients and steps in one write while keeping step titles, files and sub-recipes; ids change after it runs.
 
 Recipe photos: `create_recipe` and `update_recipe` take an `image_url`, and Tandoor downloads it. It must be a public http(s) address; addresses on your own network are refused. A photo attached to a chat cannot be uploaded. `import_recipe_from_url` copies the page's photo.
 
