@@ -91,7 +91,7 @@ scheduled until one exists. Set these up in Tandoor itself:
 
 - `import_recipe_from_url` uses only Tandoor's scraper (no JSON-LD fallback)
   and does not copy the page's photo.
-- It does not detect a recipe already imported from the same page.
+- It refuses a page already saved, but only when the source URL matches exactly.
 - Recipe `update_recipe` with `steps` replaces all steps and loses step titles.
 
 ## Development
