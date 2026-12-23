@@ -27,6 +27,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.json import JsonObjectType
 
 from .const import DOMAIN, TOOL_PREFIX
+from .skill_loader import Skill
 from .tandoor_client import TandoorAPIError, TandoorClient, ValidationError
 
 _LOGGER = logging.getLogger(__name__)
@@ -34,6 +35,8 @@ _LOGGER = logging.getLogger(__name__)
 API_PROMPT = (
     "Use these tools to manage the user's Tandoor recipes, meal plan, shopping "
     "list and pantry.\n"
+    "Before changing recipes, foods, units or aisles, call get_skill for the "
+    "matching skill and follow it, along with the house rules it returns.\n"
     "Weekly planning: find recipes with search_recipes (it takes food, keyword "
     "and book names, not ids), get meal type ids from list_meal_types, then "
     "schedule them with create_meal_plan, or bulk_create_meal_plans for a "
@@ -177,6 +180,30 @@ _MEAL = {
 }
 
 
+# Which skill a tool's description points to. Some clients never show the API
+# prompt to the model, but every client shows it the tool descriptions.
+SKILL_FOR_TOOL = {
+    "create_recipe": "recipe-style",
+    "import_recipe_from_url": "recipe-style",
+    "create_food": "recipe-style",
+    "update_ingredient": "recipe-style",
+    "update_step": "recipe-style",
+    "edit_steps": "recipe-style",
+    "update_recipe": "recipe-style",
+    "delete_recipe": "library-cleanup",
+    "audit_library": "library-cleanup",
+    "update_food": "library-cleanup",
+    "merge_foods": "library-cleanup",
+    "delete_food": "library-cleanup",
+    "update_unit": "library-cleanup",
+    "merge_units": "library-cleanup",
+    "delete_unit": "library-cleanup",
+    "add_shopping_items": "aisles",
+    "create_shopping_entry": "aisles",
+    "update_shopping_entry": "aisles",
+}
+
+
 def _tool(
     name: str,
     title: str,
@@ -185,6 +212,8 @@ def _tool(
     annotations: llm.ToolAnnotations,
 ) -> type[TandoorTool]:
     """Build one tool class; `name` doubles as the client method."""
+    if skill := SKILL_FOR_TOOL.get(name):
+        description += f" Read get_skill '{skill}' first if you have not yet."
     return type(
         "".join(p.title() for p in name.split("_")) + "Tool",
         (TandoorTool,),
@@ -883,6 +912,46 @@ TOOLS: list[type[TandoorTool]] = [
 ]
 
 
+class GetSkillTool(llm.Tool):
+    """Serve the bundled skills and the household's own rules."""
+
+    integration = DOMAIN
+    name = f"{TOOL_PREFIX}get_skill"
+    title = "Read a Tandoor skill"
+    annotations = llm.ToolAnnotations(
+        read_only=True, destructive=False, idempotent=True, open_world=False
+    )
+
+    def __init__(self, skills: dict[str, Skill], house_rules: str) -> None:
+        """Describe the available skills, so a model can pick one."""
+        self._skills = skills
+        self._house_rules = house_rules.strip()
+        listing = " ".join(f"{s.name}: {s.description}" for s in skills.values())
+        self.description = (
+            "Read the user's rules for working in Tandoor. Call this before "
+            "changing recipes, foods, units or aisles, once per skill in a "
+            f"conversation, and follow what it says. {listing} The result also "
+            "has house_rules, the user's own rules, when they have set any; "
+            "those win over the skill."
+        )
+        self.parameters = probatio.Schema(
+            {R("name", "Skill to read."): probatio.In(list(skills))}
+        )
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> llm.ToolResult:
+        """Return one skill, with the house rules when there are any."""
+        skill = self._skills[tool_input.tool_args["name"]]
+        data: JsonObjectType = {"name": skill.name, "skill": skill.content}
+        if self._house_rules:
+            data["house_rules"] = self._house_rules
+        return llm.ToolResult(data=data)
+
+
 # --------------------------------------------------------------------- API
 
 
@@ -895,6 +964,8 @@ class TandoorLLMAPI(llm.API):
     """
 
     client: TandoorClient
+    skills: dict[str, Skill]
+    house_rules: str
 
     async def async_get_api_instance(
         self, llm_context: llm.LLMContext
@@ -907,20 +978,36 @@ class TandoorLLMAPI(llm.API):
             api=self,
             api_prompt=f"Today is {today:%A, %Y-%m-%d}.\n{API_PROMPT}",
             llm_context=llm_context,
-            tools=_build_tools(self.client),
+            tools=[
+                GetSkillTool(self.skills, self.house_rules),
+                *_build_tools(self.client),
+            ],
         )
 
 
 def _build_tools(client: TandoorClient) -> list[llm.Tool]:
-    """Return every Tandoor tool, bound to the given client."""
+    """Return every tool that calls Tandoor, bound to the given client."""
     return [tool(client) for tool in TOOLS]
 
 
 def async_register(
-    hass: HomeAssistant, api_id: str, api_name: str, client: TandoorClient
+    hass: HomeAssistant,
+    api_id: str,
+    api_name: str,
+    client: TandoorClient,
+    skills: dict[str, Skill],
+    house_rules: str,
 ) -> Any:
     """Register the Tandoor LLM API and return the unregister callback."""
     _LOGGER.debug("Registering Tandoor LLM API as %s", api_id)
     return llm.async_register_api(
-        hass, TandoorLLMAPI(hass=hass, id=api_id, name=api_name, client=client)
+        hass,
+        TandoorLLMAPI(
+            hass=hass,
+            id=api_id,
+            name=api_name,
+            client=client,
+            skills=skills,
+            house_rules=house_rules,
+        ),
     )

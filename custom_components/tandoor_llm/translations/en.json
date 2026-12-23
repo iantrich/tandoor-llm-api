@@ -18,5 +18,19 @@
     "abort": {
       "already_configured": "That Tandoor server is already set up."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "House rules",
+        "description": "Rules for your own kitchen, such as default ingredients and which aisle things are in. Every AI client gets them along with the built-in skills.",
+        "data": {
+          "house_rules": "House rules"
+        },
+        "data_description": {
+          "house_rules": "Plain text or Markdown. Where a house rule and a built-in skill differ, the house rule wins."
+        }
+      }
+    }
   }
 }

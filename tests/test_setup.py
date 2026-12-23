@@ -19,6 +19,7 @@ from custom_components.tandoor_llm.tandoor_client import (  # noqa: E402
 def entry():
     e = MagicMock()
     e.data = {"url": "http://t.local:8090", "token": "tok"}
+    e.options = {"house_rules": "Aisle 6: frozen"}
     return e
 
 
@@ -29,7 +30,9 @@ async def run_setup(entry, validate):
          patch.object(integration, "async_get_clientsession"), \
          patch.object(integration.llm_api, "async_register", return_value=lambda: None) as reg:
         try:
-            result = await integration.async_setup_entry(MagicMock(), entry)
+            hass = MagicMock()
+            hass.async_add_executor_job = AsyncMock(side_effect=lambda func: func())
+            result = await integration.async_setup_entry(hass, entry)
         except Exception as err:  # noqa: BLE001
             result = err
     return result, client, reg
@@ -41,6 +44,9 @@ async def test_setup_registers_the_api(entry):
     assert result is True
     assert entry.runtime_data is client
     assert reg.call_args.args[1:3] == ("tandoor_llm", "Tandoor")
+    skills, house_rules = reg.call_args.args[4:]
+    assert "recipe-style" in skills
+    assert house_rules == "Aisle 6: frozen"
 
 
 @pytest.mark.asyncio
@@ -90,3 +96,16 @@ async def test_flow_reports_bad_token_and_unreachable_server(error, code):
 async def test_flow_rejects_a_nonsense_address():
     (kind, kw), _ = await flow_step(AsyncMock(), url="http://")
     assert kw["errors"] == {"base": "invalid_url"}
+
+
+@pytest.mark.asyncio
+async def test_options_flow_shows_and_saves_the_house_rules():
+    flow = config_flow.TandoorConfigFlow.async_get_options_flow(MagicMock())
+    saved = MagicMock(options={"house_rules": "old"})
+    with patch.object(type(flow), "config_entry", saved):
+        form = await flow.async_step_init()
+    key = next(iter(form["data_schema"].schema))
+    assert form["step_id"] == "init"
+    assert key == "house_rules" and key.description == {"suggested_value": "old"}
+    result = await flow.async_step_init({"house_rules": "new"})
+    assert result["data"] == {"house_rules": "new"}

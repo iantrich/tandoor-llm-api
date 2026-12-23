@@ -17,7 +17,8 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from . import llm_api
-from .const import LLM_API_ID, LLM_API_NAME
+from .const import CONF_HOUSE_RULES, LLM_API_ID, LLM_API_NAME
+from .skill_loader import load_skills
 from .tandoor_client import TandoorAPIError, TandoorAuthError, TandoorClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,7 +39,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: TandoorConfigEntry) -> b
         raise ConfigEntryNotReady(f"Could not reach Tandoor: {err}") from err
 
     entry.runtime_data = client
-    entry.async_on_unload(llm_api.async_register(hass, LLM_API_ID, LLM_API_NAME, client))
+    skills = await hass.async_add_executor_job(load_skills)
+    entry.async_on_unload(
+        llm_api.async_register(
+            hass,
+            LLM_API_ID,
+            LLM_API_NAME,
+            client,
+            skills,
+            entry.options.get(CONF_HOUSE_RULES, ""),
+        )
+    )
     _LOGGER.info("Tandoor LLM API registered as %s", LLM_API_ID)
     return True
 

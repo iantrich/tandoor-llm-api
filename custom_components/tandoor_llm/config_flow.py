@@ -5,8 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 import probatio
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlowWithReload,
+)
 from homeassistant.const import CONF_TOKEN, CONF_URL
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     TextSelector,
@@ -14,7 +20,7 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from .const import DOMAIN
+from .const import CONF_HOUSE_RULES, DOMAIN
 from .tandoor_client import (
     TandoorAPIError,
     TandoorAuthError,
@@ -34,6 +40,32 @@ STEP_USER_SCHEMA = probatio.Schema(
 )
 
 
+OPTIONS_SCHEMA = probatio.Schema(
+    {
+        probatio.Optional(CONF_HOUSE_RULES): TextSelector(
+            TextSelectorConfig(multiline=True)
+        ),
+    }
+)
+
+
+class TandoorOptionsFlow(OptionsFlowWithReload):
+    """Edit the house rules that are returned with every skill."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle the only step."""
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                OPTIONS_SCHEMA, self.config_entry.options
+            ),
+        )
+
+
 class TandoorConfigFlow(ConfigFlow, domain=DOMAIN):
     """Collect and verify a Tandoor URL and API token.
 
@@ -42,6 +74,12 @@ class TandoorConfigFlow(ConfigFlow, domain=DOMAIN):
     """
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> TandoorOptionsFlow:
+        """Return the options flow."""
+        return TandoorOptionsFlow()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
