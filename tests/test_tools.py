@@ -40,7 +40,7 @@ EXPECTED = {
     "update_unit", "merge_units", "delete_unit", "update_food", "merge_foods", "delete_food",
     "list_recipes_using", "update_ingredient", "update_step",
     "create_supermarket_category", "create_supermarket",
-    "add_category_to_supermarket",
+    "add_category_to_supermarket", "get_recipes", "audit_library", "edit_steps",
 }
 
 

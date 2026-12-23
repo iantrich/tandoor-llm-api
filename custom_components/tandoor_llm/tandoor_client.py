@@ -25,12 +25,17 @@ from typing import Any
 import aiohttp
 from yarl import URL
 
+from . import audit
+
 _LOGGER = logging.getLogger(__name__)
 
 RETRY_STATUSES = {429, 502, 503, 504}
 MAX_RETRIES = 3
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=60)
 MAX_KEYWORDS = 50
+BULK_READ_LIMIT = 25
+BULK_CONCURRENCY = 5
+MAX_PAGES = 50
 # Tandoor only finds a meal plan by id inside a date window.
 ANY_DATE = {"from_date": "0001-01-01", "to_date": "9999-12-31"}
 
@@ -284,6 +289,7 @@ class TandoorClient:
         self._session = session
         self._base_url = normalize_url(url)
         self._token = token
+        self._recipe_cache: dict[int, tuple[Any, dict[str, Any]]] = {}
 
     # ---------------------------------------------------------------- plumbing
 
@@ -550,6 +556,240 @@ class TandoorClient:
             recipe = await self.get_recipe(id)
         return await self._with_image(recipe, id, image_url)
 
+    # ----------------------------------------------------- bulk reads and audit
+
+    async def _all_pages(self, path: str, **params: Any) -> list[dict[str, Any]]:
+        """Every row of a paged endpoint (200 a page, at most MAX_PAGES pages)."""
+        rows: list[dict[str, Any]] = []
+        for page in range(1, MAX_PAGES + 1):
+            data = await self.request("GET", path, params=_q(page=page, page_size=200, **params))
+            rows += _results(data)
+            if not (isinstance(data, dict) and data.get("next")):
+                break
+        return rows
+
+    async def _recipe_with_source(self, url: str) -> dict[str, Any] | None:
+        """A saved recipe whose source URL is this address, ignoring a trailing slash."""
+        want = url.strip().rstrip("/").lower()
+        # Tandoor's text search does not look at URLs, so scan the overview rows.
+        for row in await self._all_pages("/api/recipe/"):
+            if (row.get("source_url") or "").strip().rstrip("/").lower() == want:
+                return {"id": row["id"], "name": row.get("name")}
+        return None
+
+    async def _recipes_by_id(self, ids: list[int]) -> dict[int, dict[str, Any]]:
+        """Full recipes, read BULK_CONCURRENCY at a time. A failed read is reported, not fatal."""
+        gate = asyncio.Semaphore(BULK_CONCURRENCY)
+        out: dict[int, dict[str, Any]] = {}
+
+        async def one(id_: int) -> None:
+            async with gate:
+                try:
+                    out[id_] = slim_recipe(await self.request("GET", f"/api/recipe/{id_}/"))
+                except TandoorAPIError as err:
+                    out[id_] = {"id": id_, "error": str(err)}
+
+        await asyncio.gather(*(one(i) for i in ids))
+        return out
+
+    async def get_recipes(self, ids: list[int]) -> dict[str, Any]:
+        """Several full recipes in one call."""
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            raise ValidationError("Give at least one recipe id.")
+        if len(ids) > BULK_READ_LIMIT:
+            raise ValidationError(f"At most {BULK_READ_LIMIT} recipes per call.")
+        found = await self._recipes_by_id(ids)
+        return {"recipes": [found[i] for i in ids]}
+
+    async def _library(self) -> dict[str, Any]:
+        """Every recipe in full (cached while its updated_at holds), foods and units."""
+        overview = await self._all_pages("/api/recipe/")
+        stale = [
+            r["id"] for r in overview
+            if self._recipe_cache.get(r["id"], (None,))[0] != r.get("updated_at") or r.get("updated_at") is None
+        ]
+        fetched = await self._recipes_by_id(stale)
+        stamps = {r["id"]: r.get("updated_at") for r in overview}
+        for id_, recipe in fetched.items():
+            if "error" not in recipe:
+                self._recipe_cache[id_] = (stamps.get(id_), recipe)
+        live = {r["id"] for r in overview}
+        for gone in set(self._recipe_cache) - live:
+            del self._recipe_cache[gone]
+        recipes = [
+            self._recipe_cache[i][1] if i in self._recipe_cache else fetched[i]
+            for i in sorted(live)
+        ]
+        return {
+            "recipes": recipes,
+            "foods": await self._all_pages("/api/food/"),
+            "units": await self._all_pages("/api/unit/"),
+        }
+
+    async def audit_library(
+        self, category: str | None = None, page: int | None = None, page_size: int | None = None
+    ) -> dict[str, Any]:
+        """Rule-based health check of recipes, foods and units; nothing is changed.
+
+        Without a category: how many findings each check has. With one: those
+        findings, paged.
+        """
+        lib = await self._library()
+        findings: dict[str, list[dict[str, Any]]] = {}
+        good = [r for r in lib["recipes"] if "error" not in r]
+        for r in good:
+            for check, detail in audit.recipe_problems(r).items():
+                findings.setdefault(check, []).append(
+                    {"recipe_id": r["id"], "name": r["name"], "detail": detail}
+                )
+        for r in lib["recipes"]:
+            if "error" in r:
+                findings.setdefault("unreadable_recipe", []).append(
+                    {"recipe_id": r["id"], "detail": r["error"]}
+                )
+        used_foods = {
+            i["food"].casefold() for r in good for s in r["steps"] for i in s["ingredients"] if i["food"]
+        }
+        used_units = {
+            i["unit"].casefold() for r in good for s in r["steps"] for i in s["ingredients"] if i["unit"]
+        }
+        unread = bool(len(good) != len(lib["recipes"]))
+        if not unread:
+            findings["unused_foods"] = [
+                {"food_id": f["id"], "name": f["name"], "detail": "in no recipe (check the pantry and shopping list before deleting)"}
+                for f in lib["foods"] if (f.get("name") or "").casefold() not in used_foods
+            ]
+            findings["unused_units"] = [
+                {"unit_id": u["id"], "name": u["name"], "detail": "in no recipe"}
+                for u in lib["units"] if (u.get("name") or "").casefold() not in used_units
+            ]
+        findings["foods_without_aisle"] = [
+            {"food_id": f["id"], "name": f["name"]}
+            for f in lib["foods"]
+            if not f.get("supermarket_category") and (f.get("name") or "").casefold() in used_foods
+        ]
+        findings["duplicate_foods"] = audit.duplicate_groups(
+            [{"id": f["id"], "name": f["name"]} for f in lib["foods"]]
+        )
+        findings["duplicate_units"] = audit.duplicate_groups(
+            [{"id": u["id"], "name": u["name"]} for u in lib["units"]]
+        )
+        findings["duplicate_recipes"] = audit.duplicate_recipes(good)
+        findings = {k: v for k, v in findings.items() if v}
+        if category is None:
+            return {
+                "recipes_checked": len(good),
+                "counts": {k: len(v) for k, v in sorted(findings.items())},
+                "note": "Call again with category=<name> to see the items. These are "
+                        "suggestions; merging or deleting needs the user's confirmation.",
+            }
+        if category not in findings:
+            return {"category": category, "total": 0, "results": [],
+                    "available": sorted(findings)}
+        size, number = max(1, min(page_size or 50, 200)), max(1, page or 1)
+        rows = findings[category]
+        start = (number - 1) * size
+        return {"category": category, "total": len(rows), "page": number,
+                "has_more": start + size < len(rows), "results": rows[start:start + size]}
+
+    # ------------------------------------------------------------- step editing
+
+    async def edit_steps(self, recipe_id: int, operations: list[dict[str, Any]]) -> dict[str, Any]:
+        """Add, remove or move steps and ingredients, keeping everything else.
+
+        Reads the recipe, applies every operation in order to that copy, and
+        writes it back once. Step titles, files and sub-recipes are carried
+        through. If any operation is invalid nothing is written. Step and
+        ingredient ids change when the write succeeds, so re-read afterwards.
+        """
+        if not operations:
+            raise ValidationError("Give at least one operation.")
+        raw = await self.request("GET", f"/api/recipe/{recipe_id}/")
+        steps: list[dict[str, Any]] = [dict(s) for s in raw.get("steps") or []]
+        cache: dict = {}
+
+        def find_step(step_id: Any) -> dict[str, Any]:
+            for step in steps:
+                if step.get("id") == step_id:
+                    return step
+            raise ValidationError(f"Step {step_id} is not in recipe {recipe_id}.")
+
+        def find_ingredient(ing_id: Any) -> tuple[dict[str, Any], int]:
+            for step in steps:
+                for n, ing in enumerate(step.get("ingredients") or []):
+                    if ing.get("id") == ing_id:
+                        return step, n
+            raise ValidationError(f"Ingredient {ing_id} is not in recipe {recipe_id}.")
+
+        def place(rows: list, row: Any, position: int | None) -> None:
+            rows.insert(len(rows) if position is None else max(0, min(position, len(rows))), row)
+
+        for n, op in enumerate(operations, 1):
+            kind = op.get("op")
+            where = f"operation {n} ({kind})"
+            try:
+                if kind == "add_ingredient":
+                    step = find_step(op.get("step_id"))
+                    if not op.get("food"):
+                        raise ValidationError("food is required.")
+                    food = await self._find_or_create("/api/food/", op["food"], cache)
+                    unit = (await self._find_or_create("/api/unit/", op["unit"], cache)
+                            if op.get("unit") else None)
+                    place(step.setdefault("ingredients", []), {
+                        "food": food, "unit": unit, "amount": op.get("amount", 0),
+                        "note": op.get("note", ""), "is_header": False, "no_amount": False,
+                    }, op.get("position"))
+                elif kind == "add_header":
+                    step = find_step(op.get("step_id"))
+                    if not op.get("note"):
+                        raise ValidationError("note (the heading text) is required.")
+                    place(step.setdefault("ingredients", []), {
+                        "food": None, "unit": None, "amount": 0, "note": op["note"],
+                        "is_header": True, "no_amount": True,
+                    }, op.get("position"))
+                elif kind == "remove_ingredient":
+                    step, at = find_ingredient(op.get("ingredient_id"))
+                    del step["ingredients"][at]
+                elif kind == "move_ingredient":
+                    step, at = find_ingredient(op.get("ingredient_id"))
+                    row = step["ingredients"].pop(at)
+                    place(find_step(op.get("step_id"))["ingredients"], row, op.get("position"))
+                elif kind == "add_step":
+                    if not op.get("instruction"):
+                        raise ValidationError("instruction is required.")
+                    new = (await self._steps([{
+                        "instruction": op["instruction"], "name": op.get("name", ""),
+                        "time": op.get("time", 0), "ingredients": op.get("ingredients") or [],
+                    }], cache))[0]
+                    place(steps, new, op.get("position"))
+                elif kind == "remove_step":
+                    steps.remove(find_step(op.get("step_id")))
+                elif kind == "move_step":
+                    step = find_step(op.get("step_id"))
+                    steps.remove(step)
+                    place(steps, step, op.get("position"))
+                else:
+                    raise ValidationError(
+                        "op must be one of add_ingredient, add_header, remove_ingredient, "
+                        "move_ingredient, add_step, remove_step, move_step."
+                    )
+            except ValidationError as err:
+                raise ValidationError(f"{where}: {err} Nothing was changed.") from err
+
+        body_steps = []
+        for order, step in enumerate(steps):
+            row = {k: v for k, v in step.items() if k not in ("id", "step_recipe_data")}
+            row["order"] = order
+            row["ingredients"] = [
+                {**{k: v for k, v in ing.items() if k != "id"}, "order": m}
+                for m, ing in enumerate(step.get("ingredients") or [])
+            ]
+            body_steps.append(row)
+        made = await self.request("PATCH", f"/api/recipe/{recipe_id}/", body={"steps": body_steps})
+        self._recipe_cache.pop(recipe_id, None)
+        return slim_recipe(made)
+
     async def delete_recipe(self, id: int) -> dict[str, Any]:
         """Delete a recipe for good. Tandoor also removes its meal plan entries, cook log and shopping links."""
         recipe = await self.request("GET", f"/api/recipe/{id}/")
@@ -558,6 +798,12 @@ class TandoorClient:
 
     async def import_recipe_from_url(self, url: str) -> dict[str, Any]:
         """Scrape a page with Tandoor's own scraper and save the result."""
+        existing = await self._recipe_with_source(url)
+        if existing:
+            raise ValidationError(
+                f"Already saved as recipe {existing['id']} ({existing['name']!r}) with this "
+                "source URL. Nothing was imported."
+            )
         resp = await self.request("POST", "/api/recipe-from-source/", body={"url": url})
         scraped = (resp or {}).get("recipe")
         if (resp or {}).get("error") or not (scraped and scraped.get("name") and scraped.get("steps")):
@@ -678,11 +924,11 @@ class TandoorClient:
             ),
             lambda r: {"id": r.get("id"), "name": r.get("name")},
         )
-        # shortcut: counts shopping entries among the first 500, upgrade if a list is longer
-        entries = _results(
-            await self.request("GET", "/api/shopping-list-entry/", params=_q(page_size=500))
+        shopping = sum(
+            1
+            for e in await self._all_pages("/api/shopping-list-entry/")
+            if _id(e.get(kind)) == id
         )
-        shopping = sum(1 for e in entries if _id(e.get(kind)) == id)
         return {
             "recipes_affected": found["count"],
             "recipes": found["results"],
@@ -706,6 +952,7 @@ class TandoorClient:
             raise ValidationError("Give at least one field to change.")
         slim = slim_food if kind == "food" else slim_unit
         before = slim(await self.request("GET", f"/api/{kind}/{id}/"))
+        fields.setdefault("name", before["name"])  # Tandoor answers 500 to a PATCH without a name
         if dry_run:
             return {"dry_run": True, "before": before, "changes": fields,
                     **await self._usage(kind, id)}
