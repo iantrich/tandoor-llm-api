@@ -1,4 +1,5 @@
 """Audit rules and the bulk/step-edit client methods."""
+import json
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -125,10 +126,13 @@ async def test_update_unit_plural_only_still_sends_name(client):
 
 @pytest.mark.asyncio
 async def test_import_refuses_a_url_already_saved(client):
-    client.request.return_value = {"results": [{"id": 4, "name": "Chili", "source_url": "https://a.com/chili/"}]}
+    client.request.return_value = {
+        "recipe": {"name": "Chili", "steps": [{"instruction": "a", "ingredients": []}]},
+        "duplicates": [{"id": 4, "name": "Chili"}],
+    }
     with pytest.raises(ValidationError, match="recipe 4"):
         await client.import_recipe_from_url("https://a.com/chili")
-    assert not [c for c in client.request.await_args_list if c.args[0] == "POST"]
+    assert [c.args[1] for c in client.request.await_args_list] == ["/api/recipe-from-source/"]
 
 
 @pytest.mark.asyncio
@@ -154,3 +158,80 @@ async def test_audit_library_counts_then_drills_down(client):
     # second audit reuses the cached recipe: only one full read in total
     full_reads = [c for c in client.request.await_args_list if c.args[1] == "/api/recipe/1/"]
     assert len(full_reads) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [
+    {"op": "add_ingredient", "step_id": 1, "food": "new food", "unit": "new unit"},
+    {"op": "add_step", "instruction": "x", "ingredients": [{"food": "new food", "unit": "new unit"}]},
+])
+async def test_edit_steps_invalid_operation_creates_no_foods_or_units(client, first):
+    client.request.return_value = RAW
+    with pytest.raises(ValidationError, match="operation 2"):
+        await client.edit_steps(9, [first, {"op": "remove_step", "step_id": 999}])
+    assert [c.args[0] for c in client.request.await_args_list] == ["GET"]
+
+
+@pytest.mark.asyncio
+async def test_edit_steps_creates_named_foods_and_units_once_valid(client):
+    async def api(method, path, **kw):
+        if path == "/api/recipe/9/":
+            return RAW
+        return {"results": []} if method == "GET" else {"id": 50, "name": kw["body"]["name"]}
+    client.request.side_effect = api
+    await client.edit_steps(9, [
+        {"op": "add_ingredient", "step_id": 1, "food": "leek", "unit": "g", "amount": 2},
+        {"op": "add_step", "instruction": "x", "ingredients": [{"food": "leek"}]},
+    ])
+    steps = client.request.await_args_list[-1].kwargs["body"]["steps"]
+    assert steps[0]["ingredients"][1]["food"] == {"id": 50, "name": "leek"}
+    assert steps[0]["ingredients"][1]["unit"] == {"id": 50, "name": "g"}
+    assert steps[2]["ingredients"][0]["food"]["name"] == "leek"
+    assert steps[2]["ingredients"][0]["unit"] is None
+
+
+class _Response:
+    status = 200
+    headers: dict = {}
+
+    def __init__(self, data):
+        self._data = data
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def text(self):
+        return json.dumps(self._data)
+
+
+@pytest.mark.asyncio
+async def test_audit_sees_an_in_place_edit_that_keeps_updated_at():
+    food = {"id": 1, "name": "leek"}
+
+    class Session:
+        def request(self, method, url, **kw):
+            if method == "PATCH":
+                food.update(kw["json"])
+                return _Response(food)
+            if url.endswith("/api/recipe/"):
+                return _Response({"results": [{"id": 1, "updated_at": "same"}]})
+            if url.endswith("/api/recipe/1/"):
+                return _Response({"id": 1, "name": "Soup", "steps": [
+                    {"id": 1, "instruction": "a", "ingredients": [{"id": 1, "food": food}]}]})
+            if url.endswith("/api/food/"):
+                return _Response({"results": [food]})
+            if url.endswith("/api/food/1/"):
+                return _Response(food)
+            return _Response({"results": []})
+
+    c = TandoorClient(Session(), "http://t.local", "SECRET")
+    assert "unused_foods" not in (await c.audit_library())["counts"]
+    await c.update_food(1, name="spring onion")
+    assert "unused_foods" not in (await c.audit_library())["counts"]
+    # Renamed in Tandoor itself: picked up once the cache expires.
+    food["name"] = "scallion"
+    c._recipe_cache_expires = 0.0
+    assert "unused_foods" not in (await c.audit_library())["counts"]

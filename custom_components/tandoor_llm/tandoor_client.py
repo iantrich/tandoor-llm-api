@@ -20,6 +20,7 @@ import ipaddress
 import json
 import logging
 import random
+import time
 from typing import Any
 
 import aiohttp
@@ -36,6 +37,7 @@ MAX_KEYWORDS = 50
 BULK_READ_LIMIT = 25
 BULK_CONCURRENCY = 5
 MAX_PAGES = 50
+AUDIT_CACHE_SECONDS = 300
 # Tandoor only finds a meal plan by id inside a date window.
 ANY_DATE = {"from_date": "0001-01-01", "to_date": "9999-12-31"}
 
@@ -290,6 +292,7 @@ class TandoorClient:
         self._base_url = normalize_url(url)
         self._token = token
         self._recipe_cache: dict[int, tuple[Any, dict[str, Any]]] = {}
+        self._recipe_cache_expires = 0.0
 
     # ---------------------------------------------------------------- plumbing
 
@@ -306,6 +309,8 @@ class TandoorClient:
         form: dict[str, str] | None = None,
     ) -> Any:
         """Send one request, retrying transient failures, and return the JSON."""
+        if method != "GET":
+            self._recipe_cache.clear()
         url = f"{self._base_url}{path}"
         headers = {"Authorization": f"Bearer {self._token}"}
         for attempt in range(MAX_RETRIES + 1):
@@ -568,15 +573,6 @@ class TandoorClient:
                 break
         return rows
 
-    async def _recipe_with_source(self, url: str) -> dict[str, Any] | None:
-        """A saved recipe whose source URL is this address, ignoring a trailing slash."""
-        want = url.strip().rstrip("/").lower()
-        # Tandoor's text search does not look at URLs, so scan the overview rows.
-        for row in await self._all_pages("/api/recipe/"):
-            if (row.get("source_url") or "").strip().rstrip("/").lower() == want:
-                return {"id": row["id"], "name": row.get("name")}
-        return None
-
     async def _recipes_by_id(self, ids: list[int]) -> dict[int, dict[str, Any]]:
         """Full recipes, read BULK_CONCURRENCY at a time. A failed read is reported, not fatal."""
         gate = asyncio.Semaphore(BULK_CONCURRENCY)
@@ -603,7 +599,16 @@ class TandoorClient:
         return {"recipes": [found[i] for i in ids]}
 
     async def _library(self) -> dict[str, Any]:
-        """Every recipe in full (cached while its updated_at holds), foods and units."""
+        """Every recipe in full, foods and units.
+
+        Recipes are cached so paging through findings does not re-read them all.
+        Editing a step, ingredient, food or unit leaves the recipe's updated_at
+        alone, so any write through this client also empties the cache, and it
+        expires to pick up such edits made in Tandoor itself.
+        """
+        if time.monotonic() >= self._recipe_cache_expires:
+            self._recipe_cache.clear()
+            self._recipe_cache_expires = time.monotonic() + AUDIT_CACHE_SECONDS
         overview = await self._all_pages("/api/recipe/")
         stale = [
             r["id"] for r in overview
@@ -733,11 +738,8 @@ class TandoorClient:
                     step = find_step(op.get("step_id"))
                     if not op.get("food"):
                         raise ValidationError("food is required.")
-                    food = await self._find_or_create("/api/food/", op["food"], cache)
-                    unit = (await self._find_or_create("/api/unit/", op["unit"], cache)
-                            if op.get("unit") else None)
                     place(step.setdefault("ingredients", []), {
-                        "food": food, "unit": unit, "amount": op.get("amount", 0),
+                        "food": op["food"], "unit": op.get("unit"), "amount": op.get("amount", 0),
                         "note": op.get("note", ""), "is_header": False, "no_amount": False,
                     }, op.get("position"))
                 elif kind == "add_header":
@@ -758,11 +760,15 @@ class TandoorClient:
                 elif kind == "add_step":
                     if not op.get("instruction"):
                         raise ValidationError("instruction is required.")
-                    new = (await self._steps([{
-                        "instruction": op["instruction"], "name": op.get("name", ""),
-                        "time": op.get("time", 0), "ingredients": op.get("ingredients") or [],
-                    }], cache))[0]
-                    place(steps, new, op.get("position"))
+                    place(steps, {
+                        "name": op.get("name", ""), "instruction": op["instruction"],
+                        "time": op.get("time", 0), "show_as_header": False,
+                        "ingredients": [
+                            {"food": i["food"], "unit": i.get("unit"), "amount": i.get("amount", 0),
+                             "note": i.get("note", ""), "is_header": False, "no_amount": False}
+                            for i in op.get("ingredients") or []
+                        ],
+                    }, op.get("position"))
                 elif kind == "remove_step":
                     steps.remove(find_step(op.get("step_id")))
                 elif kind == "move_step":
@@ -777,6 +783,15 @@ class TandoorClient:
             except ValidationError as err:
                 raise ValidationError(f"{where}: {err} Nothing was changed.") from err
 
+        # Every operation is valid: only now look up or create the foods and units
+        # that new rows give by name.
+        for step in steps:
+            for ing in step.get("ingredients") or []:
+                for kind in ("food", "unit"):
+                    if isinstance(ing.get(kind), str):
+                        ing[kind] = (await self._find_or_create(f"/api/{kind}/", ing[kind], cache)
+                                     if ing[kind] else None)
+
         body_steps = []
         for order, step in enumerate(steps):
             row = {k: v for k, v in step.items() if k not in ("id", "step_recipe_data")}
@@ -787,7 +802,6 @@ class TandoorClient:
             ]
             body_steps.append(row)
         made = await self.request("PATCH", f"/api/recipe/{recipe_id}/", body={"steps": body_steps})
-        self._recipe_cache.pop(recipe_id, None)
         return slim_recipe(made)
 
     async def delete_recipe(self, id: int) -> dict[str, Any]:
@@ -798,17 +812,17 @@ class TandoorClient:
 
     async def import_recipe_from_url(self, url: str) -> dict[str, Any]:
         """Scrape a page with Tandoor's own scraper and save the result."""
-        existing = await self._recipe_with_source(url)
-        if existing:
-            raise ValidationError(
-                f"Already saved as recipe {existing['id']} ({existing['name']!r}) with this "
-                "source URL. Nothing was imported."
-            )
         resp = await self.request("POST", "/api/recipe-from-source/", body={"url": url})
         scraped = (resp or {}).get("recipe")
         if (resp or {}).get("error") or not (scraped and scraped.get("name") and scraped.get("steps")):
             msg = (resp or {}).get("msg") or "no usable recipe found"
             raise ValidationError(f"Tandoor could not import {url}: {msg}")
+        # Recipe lists do not include source URLs; the scraper reports exact matches.
+        if existing := resp.get("duplicates"):
+            raise ValidationError(
+                f"Already saved as recipe {existing[0]['id']} ({existing[0]['name']!r}) with this "
+                "source URL. Nothing was imported."
+            )
         steps = [
             {
                 "instruction": s.get("instruction") or "",

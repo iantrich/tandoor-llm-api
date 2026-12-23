@@ -350,8 +350,8 @@ TOOLS: list[type[TandoorTool]] = [
         "import_recipe_from_url",
         "Import a recipe from a web page",
         "Import a recipe from a web page using Tandoor's own scraper and save "
-        "it. Fails without writing anything if the page cannot be read. Does not "
-        "check for a recipe already imported from the same page.",
+        "it. Fails without writing anything if the page cannot be read or a saved "
+        "recipe already has exactly this source URL.",
         {R("url", "Address of the recipe page."): str},
         WRITE_ADDITIVE,
     ),
