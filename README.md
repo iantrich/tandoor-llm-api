@@ -25,6 +25,26 @@ trimmed to the everyday kitchen workflow.
 
 Requires Tandoor 2.x and Home Assistant 2026.10 or newer.
 
+## Skills and house rules
+
+The rules for keeping a library tidy are served by the integration, so every
+connected client gets the same ones. `get_skill` returns a skill by name:
+
+| Skill | Covers |
+|---|---|
+| `recipe-style` | How recipes, ingredients, foods and units are written |
+| `library-cleanup` | Previewing, merging, deleting and editing in place |
+| `aisles` | Sorting foods into aisles |
+
+The tools that change data name the skill to read first in their descriptions.
+A tool is used because Home Assistant's MCP server sends clients no instructions
+and does not let an integration add prompts or resources.
+
+Skills are Markdown files in `custom_components/tandoor_llm/skills/`. Rules for
+your own kitchen, such as default ingredients and your aisle map, go in **House
+rules**: open the integration's **Configure** dialog. They are stored in Home
+Assistant, returned with every skill, and win where the two differ.
+
 ## Aisles
 
 In Tandoor the aisle belongs to the food, not to a shopping entry. `add_shopping_items`,
@@ -51,6 +71,7 @@ All names are prefixed `tandoor_llm__`.
 
 | Area | Tools |
 |---|---|
+| Guidance | `get_skill` |
 | Recipes | `search_recipes`, `get_recipe`, `create_recipe`, `update_recipe` (**destructive**), `delete_recipe` (**destructive**), `update_ingredient`, `update_step`, `get_recipes`, `audit_library`, `edit_steps`, `import_recipe_from_url`, `related_recipes`, `list_keywords` |
 | Foods and units | `list_foods`, `get_food`, `create_food`, `update_food`, `merge_foods` (**destructive**), `delete_food` (**destructive**), `list_units`, `update_unit`, `merge_units` (**destructive**), `delete_unit` (**destructive**), `list_recipes_using`, `parse_ingredient` |
 | Meal plan | `list_meal_types`, `create_meal_type`, `update_meal_type`, `list_meal_plans`, `get_meal_plan`, `create_meal_plan`, `bulk_create_meal_plans`, `update_meal_plan`, `delete_meal_plan` (**destructive**) |
